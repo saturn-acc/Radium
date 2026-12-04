@@ -1,0 +1,6 @@
+model vocab=32 width=16 heads=4
+embedding
+rmsnorm
+attention
+rmsnorm
+lm_head
