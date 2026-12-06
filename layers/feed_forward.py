@@ -8,15 +8,38 @@ from .sglang import sgl_gated_activation
 torch.fx.wrap("sgl_gated_activation")
 
 
-class GatedFeedForward(nn.Module):
-    def __init__(self, width: int, inner_width: int, activation: str, backend: str):
+class DenseFeedForward(nn.Module):
+    def __init__(self, width: int, inner_width: int, activation: str, *, bias: bool):
         super().__init__()
-        self.gate_and_value = nn.Linear(width, 2 * inner_width, bias=False)
-        self.output = nn.Linear(inner_width, width, bias=False)
+        activations = {
+            "silu": nn.SiLU,
+            "gelu": nn.GELU,
+            "gelu_new": lambda: nn.GELU(approximate="tanh"),
+            "relu": nn.ReLU,
+        }
+        self.up = nn.Linear(width, inner_width, bias=bias)
+        self.activation = activations[activation]()
+        self.down = nn.Linear(inner_width, width, bias=bias)
+
+    def forward(self, hidden):
+        return hidden + self.residual_update(hidden)
+
+    def residual_update(self, hidden):
+        return self.down(self.activation(self.up(hidden)))
+
+
+class GatedFeedForward(nn.Module):
+    def __init__(self, width: int, inner_width: int, activation: str, backend: str, *, bias: bool = False):
+        super().__init__()
+        self.gate_and_value = nn.Linear(width, 2 * inner_width, bias=bias)
+        self.output = nn.Linear(inner_width, width, bias=bias)
         self.activation = activation
         self.backend = backend
 
     def forward(self, hidden):
+        return hidden + self.residual_update(hidden)
+
+    def residual_update(self, hidden):
         projected = self.gate_and_value(hidden)
         if self.backend == "sgl":
             activated = sgl_gated_activation(projected, self.activation)
@@ -27,4 +50,4 @@ class GatedFeedForward(nn.Module):
             else:
                 gate = F.gelu(gate, approximate="tanh" if self.activation == "geglu_tanh" else "none")
             activated = gate * value
-        return hidden + self.output(activated)
+        return self.output(activated)

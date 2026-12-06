@@ -15,9 +15,10 @@ def sgl_attention(query, key, value):
     ).transpose(1, 2)
 
 
-def sgl_rmsnorm(hidden, weight):
+def sgl_rmsnorm(hidden, weight, eps=None):
     flat = hidden.reshape(-1, weight.numel()).contiguous()
-    normalized = load_sgl_kernels().rmsnorm(flat, weight, torch.finfo(hidden.dtype).eps)
+    eps = torch.finfo(hidden.dtype).eps if eps is None else eps
+    normalized = load_sgl_kernels().rmsnorm(flat, weight, eps)
     return normalized.reshape_as(hidden)
 
 

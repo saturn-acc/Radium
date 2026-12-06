@@ -4,6 +4,133 @@ Radium is a prototype for assembling inference graphs from short, declarative
 model descriptions. A `.rad` file is plain UTF-8 text with a small grammar.
 Python builds the graph and PyTorch supplies reusable operations.
 
+## Compile a text recipe
+
+Install the `radium` command once in your active Python environment:
+
+```sh
+python3 -m pip install .
+```
+
+Write layer names in order, separated by spaces or newlines. For example,
+[`architecture.txt`](architecture.txt) contains:
+
+```text
+tokenizer rmsnorm attention moe rmsnorm
+```
+
+```sh
+radium architecture.txt
+radium architecture.txt --model-config /path/to/config.json
+```
+
+With a `.txt` recipe and no prompt, Radium writes one file, `model.py`, in
+the current directory. The generated Python model has the resolved layer
+settings and execution order built in. You can run it without the Radium repo:
+
+```sh
+python3 model.py
+python3 model.py 1 2 3 --max-new-tokens 4
+```
+
+Running without token IDs opens an interactive prompt. Radium reads
+`tokenizer.json` from the checkpoint directory or beside the checkpoint file.
+Without a checkpoint, it looks beside `model.py`. Use `--tokenizer` to point to
+a different file or directory. JSON tokenizers require the `tokenizers`
+package. A 256-token demo can fall back to UTF-8 bytes. Prompts are encoded
+independently as plain text. Type `/exit` to quit.
+
+The file requires PyTorch and, for a build made with `--backend sgl`, the
+standalone SGLang kernel package. Pass `--checkpoint` to load a matching
+Radium state dict. Without one, it runs with seeded random weights.
+You can also import `Model` and call it with a tensor of token IDs.
+
+### Load checkpoint weights
+
+`--checkpoint` accepts a PyTorch state dict, a `.safetensors` file, a
+safetensors shard index, or a directory containing `model.safetensors` or
+`model.safetensors.index.json`. Install `safetensors` for those formats.
+
+```sh
+python3 model.py 1 2 3 --checkpoint ./checkpoint --weight-map weights.json
+```
+
+If names already match, omit `--weight-map`. Otherwise, provide a JSON
+object with every Radium state-dict key mapped to its source tensor name.
+An array of source names concatenates the tensors along dimension zero,
+in order, for packed projections such as Q/K/V. Use
+`list(Model().state_dict())` to see the generated model's keys.
+This loader expects matching architecture and floating-point weights.
+
+It inserts `embedding` and `lm_head` when omitted. A leading `tokenizer` marks
+the input boundary. The compiled graph accepts token IDs. Pass token IDs on
+the command line to try it with randomly initialized weights.
+
+Use `mlp` for a dense feed-forward block, `swiglu` or `geglu` for a gated block,
+and `moe` for a mixture of experts. Each occurrence creates a separate layer.
+Use `#` for comments. This recipe syntax accepts block names in execution order.
+
+In `.txt` recipes, adjacent attention and feed-forward blocks form a parallel
+residual stage. For example, `rmsnorm attention mlp rmsnorm` makes attention
+and MLP read the same normalized input `x`, then emits
+`x + (attention_update + mlp_update)`. This also works in reversed order and with gated
+feed-forward blocks. Adjacent pairs are grouped from left to right.
+The generated graph expresses independent branches. The current runtime uses
+the default execution stream.
+
+## Model config
+
+Pass a Radium JSON model config as the first CLI argument. The config defines
+layer order, shared dimensions, and any per-layer overrides. For example,
+save this as `model.json` and run `python3 radium.py model.json --text "Hello"`.
+
+```json
+{
+  "vocab": 256,
+  "width": 128,
+  "heads": 4,
+  "tokenizer": "byte",
+  "layers": [
+    {"type": "rmsnorm", "eps": 0.000001},
+    {"type": "attention", "heads": 4, "bias": false},
+    {"type": "swiglu", "inner_width": 384},
+    {"type": "moe", "experts": 4, "top_k": 2, "inner_width": 256},
+    "lm_head"
+  ]
+}
+```
+
+Layers can be names or objects. Attention can override `heads` and `bias`.
+RMSNorm and LayerNorm accept `eps`. Gated feed-forward layers accept
+`inner_width` and `bias`. MoE also accepts `expert_bias` and `router_bias`.
+The output projection accepts `bias`. Existing `.rad` files resolve to the
+same model config internally.
+
+### Read dimensions from a checkpoint config
+
+Pass `--model-config /path/to/config.json` alongside a block recipe. For
+example, put `embedding rmsnorm attention swiglu lm_head` in `decoder.rad`
+and run:
+
+```sh
+python3 radium.py decoder.rad --model-config /path/to/config.json 1 2 3
+```
+
+Radium reads `vocab_size`, `hidden_size`, and `num_attention_heads` from the
+checkpoint config, including configs with a nested `text_config`. Attention
+also reads `num_key_value_heads`, `head_dim`, and `attention_bias` when present.
+Normalization reads `rms_norm_eps` or `layer_norm_eps`; gated feed-forward
+blocks read `intermediate_size` and `mlp_bias`; MoE reads the expert count,
+`num_experts_per_tok`, and the expert intermediate size. A Radium layer object
+can override individual layer settings.
+
+The recipe supplies layer order and repetitions. This option imports dimensions
+for the blocks in the recipe. Tokenization, checkpoint weight mapping, and other
+architecture behavior require their own implementation.
+
+`--backend` selects how the graph executes. Prompts and checkpoints are supplied
+at runtime.
+
 ```text
 tokenizer rmsnorm attention moe
 ```

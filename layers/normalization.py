@@ -9,4 +9,4 @@ torch.fx.wrap("sgl_rmsnorm")
 
 class SGLRMSNorm(nn.RMSNorm):
     def forward(self, hidden):
-        return sgl_rmsnorm(hidden, self.weight)
+        return sgl_rmsnorm(hidden, self.weight, self.eps)

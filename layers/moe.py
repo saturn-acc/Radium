@@ -8,11 +8,19 @@ torch.fx.wrap("sgl_moe_route")
 
 
 class MixtureOfExperts(nn.Module):
-    def __init__(self, width: int, experts: int, top_k: int, backend: str = "torch"):
+    def __init__(
+        self, width: int, experts: int, top_k: int, backend: str = "torch",
+        *, inner_width=None, expert_bias: bool = True, router_bias: bool = False,
+    ):
         super().__init__()
-        self.router = nn.Linear(width, experts, bias=False)
+        inner_width = 4 * width if inner_width is None else inner_width
+        self.router = nn.Linear(width, experts, bias=router_bias)
         self.experts = nn.ModuleList(
-            nn.Sequential(nn.Linear(width, 4 * width), nn.SiLU(), nn.Linear(4 * width, width))
+            nn.Sequential(
+                nn.Linear(width, inner_width, bias=expert_bias),
+                nn.SiLU(),
+                nn.Linear(inner_width, width, bias=expert_bias),
+            )
             for _ in range(experts)
         )
         self.top_k = top_k

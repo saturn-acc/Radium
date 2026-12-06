@@ -9,20 +9,35 @@ torch.fx.wrap("sgl_attention")
 
 
 class Attention(nn.Module):
-    def __init__(self, width: int, heads: int, backend: str = "torch"):
+    def __init__(
+        self, width: int, heads: int, backend: str = "torch",
+        *, bias: bool = False, kv_heads: int = None, head_dim: int = None,
+    ):
         super().__init__()
         self.heads = heads
-        self.head_width = width // heads
+        self.kv_heads = heads if kv_heads is None else kv_heads
+        self.head_width = width // heads if head_dim is None else head_dim
+        self.query_width = self.heads * self.head_width
+        self.kv_width = self.kv_heads * self.head_width
         self.backend = backend
-        self.qkv = nn.Linear(width, 3 * width, bias=False)
-        self.output = nn.Linear(width, width, bias=False)
+        self.qkv = nn.Linear(width, self.query_width + 2 * self.kv_width, bias=bias)
+        self.output = nn.Linear(self.query_width, width, bias=bias)
 
     def forward(self, hidden):
-        batch, length, width = hidden.shape
-        qkv = self.qkv(hidden).reshape(batch, length, 3, self.heads, self.head_width)
-        query, key, value = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+        return hidden + self.residual_update(hidden)
+
+    def residual_update(self, hidden):
+        batch, length, _ = hidden.shape
+        query, key, value = self.qkv(hidden).split((self.query_width, self.kv_width, self.kv_width), dim=-1)
+        query = query.reshape(batch, length, self.heads, self.head_width).transpose(1, 2)
+        key = key.reshape(batch, length, self.kv_heads, self.head_width).transpose(1, 2)
+        value = value.reshape(batch, length, self.kv_heads, self.head_width).transpose(1, 2)
         if self.backend == "sgl":
             attended = sgl_attention(query, key, value)
         else:
+            if self.kv_heads != self.heads:
+                copies = self.heads // self.kv_heads
+                key = key.repeat_interleave(copies, dim=1)
+                value = value.repeat_interleave(copies, dim=1)
             attended = F.scaled_dot_product_attention(query, key, value, is_causal=True)
-        return hidden + self.output(attended.transpose(1, 2).reshape(batch, length, width))
+        return self.output(attended.transpose(1, 2).reshape(batch, length, self.query_width))

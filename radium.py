@@ -1,97 +1,129 @@
 """Assemble a small causal inference graph from a Radium spec."""
 
 import argparse
-import re
+import json
 from pathlib import Path
 
 import torch
 from torch import nn
 
+from checkpoint import load_checkpoint
 from layers.attention import Attention
-from layers.feed_forward import GatedFeedForward
+from layers.feed_forward import DenseFeedForward, GatedFeedForward
 from layers.moe import MixtureOfExperts
 from layers.normalization import SGLRMSNorm
 from layers.sampling import sample_token
+from model_config import ModelConfig
+from model_export import write_model
 
 
-def spec_lines(source: str) -> list[str]:
-    lines = [line.partition("#")[0].strip() for line in source.splitlines()]
-    return [line for line in lines if line]
+class ModelGraph(nn.Sequential):
+    def __init__(self, layers, groups):
+        super().__init__(*layers)
+        self.groups = tuple(groups)
+
+    def forward(self, token_ids):
+        hidden = token_ids
+        for group in self.groups:
+            if len(group) == 1:
+                hidden = self[group[0]](hidden)
+            else:
+                first, second = group
+                first_update = self[first].residual_update(hidden)
+                second_update = self[second].residual_update(hidden)
+                hidden = hidden + (first_update + second_update)
+        return hidden
 
 
-def compile_spec(source: str, *, backend: str = "torch") -> tuple[torch.fx.GraphModule, int]:
+def layer_constructors(config: ModelConfig, backend: str):
     if backend not in {"torch", "sgl"}:
         raise ValueError(f"Unknown kernel backend: {backend}")
-    lines = spec_lines(source)
-    if not lines:
-        raise ValueError("Expected a model specification")
-    header = re.fullmatch(r"model vocab=([0-9]+) width=([0-9]+) heads=([0-9]+)", lines[0])
-    if header is None and lines[0].split()[0] == "model":
-        raise ValueError("Expected a header like 'model vocab=256 width=128 heads=4'")
-    vocab, width, heads = map(int, header.groups()) if header else (256, 128, 4)
-    if min(vocab, width, heads) < 1 or width % heads:
-        raise ValueError("Dimensions must be positive and width must be divisible by heads")
 
-    ops = " ".join(lines[1:] if header else lines).split()
-    if ops[:1] == ["tokenizer"]:
-        if vocab != 256:
-            raise ValueError("The byte tokenizer requires vocab=256")
-        ops = ops[1:]
-        if ops[:1] != ["embedding"]:
-            ops.insert(0, "embedding")
-        if ops[-1:] != ["lm_head"]:
-            ops.append("lm_head")
-    if ops[:1] != ["embedding"] or ops[-1:] != ["lm_head"]:
-        raise ValueError("The graph must start with embedding and end with lm_head")
-
-    layers = [nn.Embedding(vocab, width)]
-    for op in ops[1:-1]:
-        if op == "rmsnorm":
+    width, vocab = config.width, config.vocab
+    for kind, settings in config.layers:
+        if kind == "embedding":
+            yield nn.Embedding, (vocab, width), {}
+        elif kind == "lm_head":
+            yield nn.Linear, (width, vocab), settings
+        elif kind == "rmsnorm":
             norm = SGLRMSNorm if backend == "sgl" else nn.RMSNorm
-            layers.append(norm(width))
-        elif op == "layernorm":
-            layers.append(nn.LayerNorm(width))
-        elif op == "attention":
-            if backend == "sgl" and (width // heads % 8 or width // heads > 256):
+            yield norm, (width,), settings
+        elif kind == "layernorm":
+            yield nn.LayerNorm, (width,), settings
+        elif kind == "attention":
+            head_width = settings["head_dim"]
+            if backend == "sgl" and (head_width % 8 or head_width > 256):
                 raise ValueError("SGL attention requires head width divisible by 8 and at most 256")
-            layers.append(Attention(width, heads, backend))
-        elif op == "moe" or (moe := re.fullmatch(r"moe:([0-9]+):([0-9]+)", op)):
-            experts, top_k = (4, 2) if op == "moe" else map(int, moe.groups())
-            if not 1 <= top_k <= experts:
-                raise ValueError("MoE requires 1 <= top_k <= experts")
-            layers.append(MixtureOfExperts(width, experts, top_k, backend))
-        elif gated := re.fullmatch(r"(swiglu|geglu|geglu_tanh)(?::([0-9]+))?", op):
-            activation, inner = gated.groups()
-            inner_width = int(inner) if inner else 4 * width
-            if inner_width < 1 or (backend == "sgl" and inner_width % 8):
-                raise ValueError("Gated FFN width must be positive and divisible by eight for SGL")
-            layers.append(GatedFeedForward(width, inner_width, activation, backend))
+            yield Attention, (width,), dict(settings, backend=backend)
+        elif kind == "moe":
+            yield MixtureOfExperts, (width,), dict(settings, backend=backend)
+        elif kind == "mlp":
+            yield DenseFeedForward, (width,), settings
         else:
-            raise ValueError(f"Unsupported block: {op}")
-    layers.append(nn.Linear(width, vocab, bias=False))
-    return torch.fx.symbolic_trace(nn.Sequential(*layers).eval()), vocab
+            if backend == "sgl" and settings["inner_width"] % 8:
+                raise ValueError("Gated FFN width must be divisible by eight for SGL")
+            yield GatedFeedForward, (width,), dict(settings, activation=kind, backend=backend)
+
+
+def compile_model(config: ModelConfig, *, backend: str = "torch") -> tuple[torch.fx.GraphModule, int]:
+    layers = [constructor(*args, **kwargs) for constructor, args, kwargs in layer_constructors(config, backend)]
+    return torch.fx.symbolic_trace(ModelGraph(layers, config.layer_groups()).eval()), config.vocab
+
+
+def compile_spec(source: str, *, backend: str = "torch", checkpoint_config=None) -> tuple[torch.fx.GraphModule, int]:
+    return compile_model(ModelConfig.from_spec(source, checkpoint_config=checkpoint_config), backend=backend)
+
+
+def compile_recipe(source: str, *, backend: str = "torch", checkpoint_config=None) -> tuple[torch.fx.GraphModule, int]:
+    config = ModelConfig.from_spec(source, checkpoint_config=checkpoint_config, recipe=True)
+    return compile_model(config, backend=backend)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("spec", type=Path)
+    parser.add_argument("spec", type=Path, help="Radium .txt recipe, .json model config, or .rad spec")
     parser.add_argument("tokens", nargs="*", type=int)
     parser.add_argument("--text", help="UTF-8 prompt for a spec starting with tokenizer")
-    parser.add_argument("--checkpoint", type=Path, help="PyTorch state dict for the compiled graph")
+    parser.add_argument("--checkpoint", type=Path, help="PyTorch or safetensors checkpoint")
+    parser.add_argument("--weight-map", type=Path, help="JSON mapping from Radium names to checkpoint names")
+    parser.add_argument("--model-config", type=Path, help="Checkpoint config.json for layer dimensions")
+    parser.add_argument("--compile-only", action="store_true", help="Generate a standalone model.py without allocating weights")
     parser.add_argument("--max-new-tokens", type=int, default=1)
     parser.add_argument("--backend", choices=("torch", "sgl"), default="torch")
     parser.add_argument("--top-p", type=float, help="Enable nucleus sampling with 0 < p <= 1")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
     torch.manual_seed(0)
     try:
+        if args.weight_map is not None and args.checkpoint is None:
+            raise ValueError("--weight-map requires --checkpoint")
         source = args.spec.read_text(encoding="utf-8")
-        graph, vocab = compile_spec(source, backend=args.backend)
+        checkpoint_config = None
+        if args.model_config is not None:
+            checkpoint_config = json.loads(args.model_config.read_text(encoding="utf-8"))
+            if not isinstance(checkpoint_config, dict):
+                raise ValueError("Checkpoint config must be a JSON object")
+        config = (
+            ModelConfig.from_mapping(json.loads(source), checkpoint_config=checkpoint_config)
+            if args.spec.suffix.lower() == ".json"
+            else ModelConfig.from_spec(
+                source, checkpoint_config=checkpoint_config, recipe=args.spec.suffix.lower() == ".txt"
+            )
+        )
+        if args.compile_only or (
+            args.spec.suffix.lower() == ".txt" and args.text is None and not args.tokens and args.checkpoint is None
+        ):
+            if args.text is not None or args.tokens or args.checkpoint is not None:
+                raise ValueError("--compile-only expects a recipe or config without a prompt or weights")
+            output = Path("model.py")
+            inputs = (args.spec, args.model_config)
+            if any(path is not None and path.resolve() == output.resolve() for path in inputs):
+                raise ValueError("The generated model.py would overwrite an input file")
+            write_model(output, config, args.backend, layer_constructors(config, args.backend))
+            return
+        graph, vocab = compile_model(config, backend=args.backend)
         if args.text is not None:
-            lines = spec_lines(source)
-            if lines[0].split()[0] == "model":
-                lines = lines[1:]
-            if args.tokens or " ".join(lines).split()[:1] != ["tokenizer"]:
-                raise ValueError("--text requires a tokenizer directive and no positional token IDs")
+            if args.tokens or config.tokenizer != "byte":
+                raise ValueError("--text requires the byte tokenizer and no positional token IDs")
             tokens = list(args.text.encode("utf-8"))
         else:
             tokens = args.tokens
@@ -102,7 +134,7 @@ def main():
         if any(token < 0 or token >= vocab for token in tokens):
             raise ValueError(f"Token IDs must be between 0 and {vocab - 1}")
         if args.checkpoint:
-            graph.load_state_dict(torch.load(args.checkpoint, map_location="cpu", weights_only=True))
+            load_checkpoint(graph, args.checkpoint, args.weight_map)
         device = torch.device("cpu")
         if args.backend == "sgl":
             if not torch.version.cuda or not torch.cuda.is_available():
