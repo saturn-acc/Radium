@@ -46,12 +46,6 @@ With Radium installed, pass the recipe and the trained weights:
 radium architecture.txt --weights /path/to/model.safetensors
 ```
 
-For the Llama 3.2 1B files in this checkout, run this from the project root:
-
-```sh
-radium llama3.2-1b/architecture.txt --weights models/model.safetensors
-```
-
 Radium reads `config.json` and `tokenizer.json` beside the weights, uses
 `weight-map.json` beside the recipe when present, and opens the text prompt.
 For sharded safetensors, pass the index file or checkpoint folder to `--weights`.
@@ -60,13 +54,13 @@ Install the command once in your Python environment with `python3 -m pip install
 You can also start the prompt from the checkout using the model folder:
 
 ```sh
-./run llama3.2-1b
+./run /path/to/recipe-folder
 ```
 
 Type a prompt and press Enter. Type `/exit` to quit. The launcher uses the
 model folder’s `.venv`, the project’s `.venv`, or your current Python.
 On a fresh Python environment, install the dependencies once with
-`python3 -m pip install .`. The installed command is `radium run llama3.2-1b`.
+`python3 -m pip install .`. The installed command is `radium run /path/to/recipe-folder`.
 
 Pass any folder containing `architecture.txt` and an optional `weight-map.json`.
 Radium looks for the checkpoint’s `config.json` and safetensors weights in that folder, its `models/`

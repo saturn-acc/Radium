@@ -3,8 +3,7 @@
 Radium compiles a short model architecture recipe into a single runnable Python
 file, `model.py`. The generated engine can load a compatible checkpoint, use
 its tokenizer, and take questions at a terminal prompt. The prototype runs on
-CPU. The end goal is to compile and run Inkling 2 Mini from its released
-checkpoint.
+CPU.
 
 ## Run the prototype
 
@@ -78,20 +77,6 @@ The standalone SGLang RoPE kernel matched PyTorch on an RTX 4080 SUPER for
 both split-half and interleaved rotation. Full-engine CUDA inference still
 needs verification.
 
-## Inkling 2 Mini end test
-
-The target is to compile Mini's text decoder from a Radium recipe, load its
-checkpoint and tokenizer, and generate text. These pieces are still pending:
-
-- Shared-weight layer loops with state tracked for each pass.
-- Mini's local and global attention variants, learned relative-position
-  bias, attention sinks, causal convolution, and sigmoid expert routing.
-- Loading the released mixed NVFP4 and MXFP8 weights and mapping them to the
-  compiled graph.
-- Matching reference logits on a tiny Inkling checkpoint before generating
-  with the full checkpoint. The RTX 4080 is the planned CUDA development
-  machine. The full checkpoint needs a separate memory and hardware plan.
-
 Production serving also needs incremental decoding with KV and convolution
 caches, sparse expert execution, request scheduling, and continuous batching.
 
@@ -107,4 +92,3 @@ caches, sparse expert execution, request scheduling, and continuous batching.
 | [layers](layers/) | Model blocks and sampling. |
 | [layers/sglang.py](layers/sglang.py) and [layers/kernels](layers/kernels/) | Kernel call adapters and the standalone kernel loader. |
 | [pyproject.toml](pyproject.toml) and [setup.cfg](setup.cfg) | Python packaging and the `radium` command. |
-| [model.py](model.py) | Generated engine for the current example. Recompiling the recipe replaces this file in the working directory. |

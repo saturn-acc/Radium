@@ -3,3 +3,16 @@ __pycache__/
 build/
 dist/
 .venv/
+
+# Local checkpoints and downloaded model workspaces
+/models/
+/llama3.2-1b/
+*.safetensors
+*.safetensors.index.json
+*.gguf
+*.pt
+*.pth
+pytorch_model*.bin
+
+# Standalone engine emitted by the compiler
+model.py
