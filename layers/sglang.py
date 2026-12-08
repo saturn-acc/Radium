@@ -5,6 +5,18 @@ import torch
 from .kernels.sglang import load_kernel_family, load_sgl_kernels
 
 
+def sgl_rotary(query, key, positions, cos, sin, interleaved):
+    # The kernel writes in place. Give it private token-major buffers.
+    batch, length, _, head_dim = query.shape
+    q = query.reshape(batch * length, -1).clone(memory_format=torch.contiguous_format)
+    k = key.reshape(batch * length, -1).clone(memory_format=torch.contiguous_format)
+    cache = torch.cat((cos, sin), dim=-1).to(query.dtype)
+    load_kernel_family("elementwise").rotary_embedding(
+        positions.repeat(batch), q, k, head_dim, cache, not interleaved,
+    )
+    return q.reshape_as(query), k.reshape_as(key)
+
+
 def sgl_attention(query, key, value):
     # The entire prefix is already present in K and V.
     return load_kernel_family("flash_attn").flash_attn_with_kvcache(

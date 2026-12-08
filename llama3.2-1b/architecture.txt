@@ -1,0 +1,167 @@
+# Llama 3.2 1B text decoder. Compile with --model-config ../models/config.json.
+tokenizer
+embedding
+
+# Decoder layer 1
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 2
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 3
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 4
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 5
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 6
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 7
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 8
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 9
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 10
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 11
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 12
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 13
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 14
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 15
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Decoder layer 16
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+swiglu
+add input
+
+# Final normalization and output projection
+rmsnorm
+lm_head

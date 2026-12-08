@@ -4,6 +4,75 @@ Radium is a prototype for assembling inference graphs from short, declarative
 model descriptions. A `.rad` file is plain UTF-8 text with a small grammar.
 Python builds the graph and PyTorch supplies reusable operations.
 
+## Quick setup
+
+Install Radium on Apple silicon macOS or x86-64 / ARM64 Linux:
+
+```sh
+curl -fsSL https://github.com/saturn-acc/Radium/releases/latest/download/install.sh | sh
+```
+
+The release installer verifies the wheel, sets up Python 3.12, and installs
+Radium, PyTorch, safetensors, and tokenizers in an isolated environment.
+Type `radium --help` to check the install. Open a new terminal if the installer
+updates your shell path.
+
+To work on Radium from a source checkout instead:
+
+```sh
+git clone https://github.com/saturn-acc/Radium.git
+cd Radium
+./setup
+```
+
+Setup creates a local Python environment, installs PyTorch, safetensors,
+tokenizers, and the `radium` command, and fetches Python 3.12 when needed.
+It uses prebuilt libraries on macOS. The first install downloads the libraries,
+and later runs reuse the environment. If setup updates your shell path, open
+a new terminal. You can also use `.venv/bin/radium` immediately from the checkout.
+
+```sh
+radium --help
+radium architecture.txt --weights /path/to/model.safetensors
+```
+
+Use a recipe that matches your own checkpoint. Model weights are a separate download.
+
+## Run a local model
+
+With Radium installed, pass the recipe and the trained weights:
+
+```sh
+radium architecture.txt --weights /path/to/model.safetensors
+```
+
+For the Llama 3.2 1B files in this checkout, run this from the project root:
+
+```sh
+radium llama3.2-1b/architecture.txt --weights models/model.safetensors
+```
+
+Radium reads `config.json` and `tokenizer.json` beside the weights, uses
+`weight-map.json` beside the recipe when present, and opens the text prompt.
+For sharded safetensors, pass the index file or checkpoint folder to `--weights`.
+Install the command once in your Python environment with `python3 -m pip install .`.
+
+You can also start the prompt from the checkout using the model folder:
+
+```sh
+./run llama3.2-1b
+```
+
+Type a prompt and press Enter. Type `/exit` to quit. The launcher uses the
+model folder’s `.venv`, the project’s `.venv`, or your current Python.
+On a fresh Python environment, install the dependencies once with
+`python3 -m pip install .`. The installed command is `radium run llama3.2-1b`.
+
+Pass any folder containing `architecture.txt` and an optional `weight-map.json`.
+Radium looks for the checkpoint’s `config.json` and safetensors weights in that folder, its `models/`
+subfolder, then the adjacent `../models/` folder. To use a different checkpoint,
+add `--checkpoint PATH`. Each launch compiles a temporary engine.
+
 ## Compile a text recipe
 
 Install the `radium` command once in your active Python environment:
@@ -78,6 +147,28 @@ feed-forward blocks. Adjacent pairs are grouped from left to right.
 The generated graph expresses independent branches. The current runtime uses
 the default execution stream.
 
+Use `save input` and `add input` in a `.txt` recipe to write an explicit residual connection.
+
+```text
+tokenizer
+save input
+rmsnorm
+attention
+add input
+save input
+rmsnorm
+moe
+add input
+rmsnorm
+```
+
+`save input` remembers the current hidden state. The layers that follow run in
+the order written. Attention, feed-forward, and MoE blocks inside the pair
+produce only their update. `add input` adds the most recently saved state to the
+current result and closes the pair. Pairs may repeat or nest. The first pair
+above computes `x + attention_update(rmsnorm(x))`. Use `swiglu` in place of
+`moe` for a Llama-style feed-forward stage.
+
 ## Model config
 
 Pass a Radium JSON model config as the first CLI argument. The config defines
@@ -119,6 +210,26 @@ python3 radium.py decoder.rad --model-config /path/to/config.json 1 2 3
 Radium reads `vocab_size`, `hidden_size`, and `num_attention_heads` from the
 checkpoint config, including configs with a nested `text_config`. Attention
 also reads `num_key_value_heads`, `head_dim`, and `attention_bias` when present.
+Each attention occurrence applies RoPE to its own projected queries and keys
+when the config supplies `rope_parameters` or the older `rope_theta` and
+`rope_scaling` fields. A Radium JSON config can set `rope_parameters` once
+for all attention layers, replace it on individual layers, or set it to
+`null` to disable rotation there. For example:
+
+```json
+{
+  "rope_parameters": {"rope_theta": 10000, "rope_type": "default"},
+  "layers": ["embedding", "attention", "attention", "lm_head"]
+}
+```
+
+The compiler resolves `default`, `linear`, and `llama3` scaling into rotation
+frequencies. The same engine operation uses those frequencies on every call.
+`partial_rotary_factor` controls how much of each head rotates, and
+`interleaved` selects adjacent pairs (the default pairs the two halves).
+The PyTorch backend applies the rotations directly. The SGLang backend calls
+the standalone `elementwise.rotary_embedding` kernel.
+
 Normalization reads `rms_norm_eps` or `layer_norm_eps`; gated feed-forward
 blocks read `intermediate_size` and `mlp_bias`; MoE reads the expert count,
 `num_experts_per_tok`, and the expert intermediate size. A Radium layer object

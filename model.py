@@ -14,10 +14,41 @@ VOCAB_SIZE = 256
 BACKEND = 'torch'
 
 
+def apply_rotary(query, key, frequencies, interleaved, backend):
+    """Rotate projected Q and K with shape [batch, sequence, heads, head_dim]."""
+    positions = torch.arange(query.size(1), device=query.device)
+    inverse = torch.tensor(frequencies, device=query.device, dtype=torch.float32)
+    angles = torch.outer(positions.float(), inverse)
+    cos, sin = angles.cos(), angles.sin()
+    if backend == "sgl":
+        return sgl_rotary(query, key, positions, cos, sin, interleaved)
+
+    cos = cos[None, :, None, :]
+    sin = sin[None, :, None, :]
+    dim = 2 * len(frequencies)
+
+    def rotate(tensor):
+        prefix = tensor[..., :dim].float()
+        if interleaved:
+            first, second = prefix[..., ::2], prefix[..., 1::2]
+        else:
+            first, second = prefix.chunk(2, dim=-1)
+        left = first * cos - second * sin
+        right = second * cos + first * sin
+        if interleaved:
+            rotated = torch.stack((left, right), -1).flatten(-2)
+        else:
+            rotated = torch.cat((left, right), -1)
+        return torch.cat((rotated.to(tensor.dtype), tensor[..., dim:]), -1)
+
+    return rotate(query), rotate(key)
+
+
 class Attention(nn.Module):
     def __init__(
         self, width: int, heads: int, backend: str = "torch",
         *, bias: bool = False, kv_heads: int = None, head_dim: int = None,
+        rotary_frequencies=(), rotary_interleaved=False,
     ):
         super().__init__()
         self.heads = heads
@@ -26,6 +57,8 @@ class Attention(nn.Module):
         self.query_width = self.heads * self.head_width
         self.kv_width = self.kv_heads * self.head_width
         self.backend = backend
+        self.rotary_frequencies = rotary_frequencies
+        self.rotary_interleaved = rotary_interleaved
         self.qkv = nn.Linear(width, self.query_width + 2 * self.kv_width, bias=bias)
         self.output = nn.Linear(self.query_width, width, bias=bias)
 
@@ -35,8 +68,12 @@ class Attention(nn.Module):
     def residual_update(self, hidden):
         batch, length, _ = hidden.shape
         query, key, value = self.qkv(hidden).split((self.query_width, self.kv_width, self.kv_width), dim=-1)
-        query = query.reshape(batch, length, self.heads, self.head_width).transpose(1, 2)
-        key = key.reshape(batch, length, self.kv_heads, self.head_width).transpose(1, 2)
+        query = query.reshape(batch, length, self.heads, self.head_width)
+        key = key.reshape(batch, length, self.kv_heads, self.head_width)
+        if self.rotary_frequencies:
+            query, key = apply_rotary(query, key, self.rotary_frequencies, self.rotary_interleaved, self.backend)
+        query = query.transpose(1, 2)
+        key = key.transpose(1, 2)
         value = value.reshape(batch, length, self.kv_heads, self.head_width).transpose(1, 2)
         if self.backend == "sgl":
             attended = sgl_attention(query, key, value)
@@ -69,6 +106,9 @@ class MixtureOfExperts(nn.Module):
         self.backend = backend
 
     def forward(self, hidden):
+        return hidden + self.residual_update(hidden)
+
+    def residual_update(self, hidden):
         router_logits = self.router(hidden)
         if self.backend == "sgl":
             route_weights, indices = sgl_moe_route(router_logits, self.top_k)
@@ -77,7 +117,7 @@ class MixtureOfExperts(nn.Module):
             route_weights = scores.softmax(dim=-1)
         weights = torch.zeros_like(router_logits).scatter(-1, indices, route_weights)
         outputs = torch.stack([expert(hidden) for expert in self.experts], dim=-2)
-        return hidden + (outputs * weights.unsqueeze(-1)).sum(dim=-2)
+        return (outputs * weights.unsqueeze(-1)).sum(dim=-2)
 
 
 class Model(nn.Sequential):

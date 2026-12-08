@@ -1,0 +1,13 @@
+#!/bin/sh
+# Use the recipe's Python environment when running from a source checkout.
+set -eu
+root=$(dirname "$0")
+folder=${1:-.}
+if [ -x "$folder/.venv/bin/python" ]; then
+    python="$folder/.venv/bin/python"
+elif [ -x "$root/.venv/bin/python" ]; then
+    python="$root/.venv/bin/python"
+else
+    python=python3
+fi
+exec "$python" "$root/radium.py" run "$@"

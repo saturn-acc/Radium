@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+
+project=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" != arm64 ]; then
+    echo "Radium's PyTorch wheels require Apple silicon on macOS. On an Apple silicon Mac, reopen Terminal without Rosetta and run ./setup again." >&2
+    exit 1
+fi
+
+# uv can install Python too, so a fresh Mac only needs the checkout and curl.
+if command -v uv >/dev/null 2>&1; then
+    uv=uv
+else
+    tools_dir=$(mktemp -d)
+    trap 'rm -rf "$tools_dir"' EXIT
+    curl -fsSL https://astral.sh/uv/install.sh -o "$tools_dir/install.sh"
+    UV_UNMANAGED_INSTALL="$tools_dir" sh "$tools_dir/install.sh"
+    uv="$tools_dir/uv"
+fi
+
+environment="$project/.venv"
+if [ ! -x "$environment/bin/python" ]; then
+    "$uv" venv --python 3.12 "$environment"
+fi
+"$uv" pip install --python "$environment/bin/python" --editable "$project"
+
+bin_dir=$("$uv" tool dir --bin)
+mkdir -p "$bin_dir"
+launcher="$bin_dir/radium"
+if [ ! -e "$launcher" ] && [ ! -L "$launcher" ]; then
+    ln -s "$environment/bin/radium" "$launcher"
+elif [ ! "$launcher" -ef "$environment/bin/radium" ]; then
+    echo "Radium is installed at $environment/bin/radium. Another command already occupies $launcher."
+    exit 0
+fi
+case ":${PATH}:" in
+    *":$bin_dir:"*) ;;
+    *) "$uv" tool update-shell
+       echo "Open a new terminal to use the radium command." ;;
+esac
+echo "Ready. Try: radium architecture.txt --weights /path/to/model.safetensors"

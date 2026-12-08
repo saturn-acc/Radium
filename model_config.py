@@ -4,8 +4,57 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from difflib import get_close_matches
+
+
+def resolve_rope(parameters, head_dim):
+    """Compile fixed-frequency RoPE settings into model-independent rotations."""
+    if parameters is None:
+        return {}
+    if not isinstance(parameters, dict):
+        raise ValueError("rope_parameters must be an object or null")
+    mode = parameters.get("rope_type", parameters.get("type", "default"))
+    allowed = {"type", "rope_type", "rope_theta", "partial_rotary_factor", "interleaved"}
+    if mode in ("linear", "llama3"):
+        allowed.add("factor")
+    elif mode != "default":
+        raise ValueError(f"Unsupported RoPE scaling type: {mode!r}")
+    if mode == "llama3":
+        allowed.update(("low_freq_factor", "high_freq_factor", "original_max_position_embeddings"))
+    if unknown := parameters.keys() - allowed:
+        raise ValueError(f"Unsupported RoPE settings: {sorted(unknown)}")
+
+    def positive(name, default=None):
+        value = parameters.get(name, default)
+        if type(value) not in (float, int) or not 0 < value < math.inf:
+            raise ValueError(f"RoPE {name} must be a positive finite number")
+        return value
+
+    base = positive("rope_theta")
+    fraction = positive("partial_rotary_factor", 1.0)
+    if fraction > 1:
+        raise ValueError("partial_rotary_factor must be at most one")
+    dim = int(head_dim * fraction)
+    if dim < 2 or dim % 2:
+        raise ValueError("RoPE requires a positive even rotary dimension")
+    interleaved = parameters.get("interleaved", False)
+    if type(interleaved) is not bool:
+        raise ValueError("RoPE interleaved must be a boolean")
+    frequencies = [base ** (-i / dim) for i in range(0, dim, 2)]
+    if mode == "linear":
+        factor = positive("factor")
+        frequencies = [freq / factor for freq in frequencies]
+    elif mode == "llama3":
+        factor = positive("factor")
+        low, high = positive("low_freq_factor"), positive("high_freq_factor")
+        context = positive("original_max_position_embeddings")
+        if high <= low:
+            raise ValueError("high_freq_factor must exceed low_freq_factor")
+        for i, freq in enumerate(frequencies):
+            blend = min(1.0, max(0.0, (context * freq / math.tau - low) / (high - low)))
+            frequencies[i] = freq * (blend + (1 - blend) / factor)
+    return {"rotary_frequencies": tuple(frequencies), "rotary_interleaved": interleaved}
 
 
 @dataclass
@@ -15,27 +64,38 @@ class ModelConfig:
     tokenizer: str | None
     layers: list[tuple[str, dict]]
     parallel_attention_mlp: bool = False
+    residual_markers: dict[int, list[str]] = field(default_factory=dict)
 
-    def layer_groups(self):
-        """Group adjacent attention and feed-forward layers without overlapping pairs."""
+    def execution_steps(self):
+        """Resolve explicit residual scopes and legacy parallel pairs in recipe order."""
         feed_forward = {"mlp", "swiglu", "geglu", "geglu_tanh"}
+        residual_blocks = feed_forward | {"attention", "moe"}
+        depth = 0
         index = 0
         while index < len(self.layers):
+            for marker in self.residual_markers.get(index, ()):
+                yield marker, ()
+                depth += 1 if marker == "save" else -1
             kind = self.layers[index][0]
             following = self.layers[index + 1][0] if index + 1 < len(self.layers) else None
-            if self.parallel_attention_mlp and (
+            if self.parallel_attention_mlp and not depth and index + 1 not in self.residual_markers and (
                 (kind == "attention" and following in feed_forward)
                 or (kind in feed_forward and following == "attention")
             ):
-                yield (index, index + 1)
+                yield "parallel", (index, index + 1)
                 index += 2
             else:
-                yield (index,)
+                yield ("update" if depth and kind in residual_blocks else "layer"), (index,)
                 index += 1
+
+    def layer_groups(self):
+        for _, indices in self.execution_steps():
+            if indices:
+                yield indices
 
     @classmethod
     def from_mapping(cls, config, *, checkpoint_config=None):
-        if not isinstance(config, dict) or config.keys() - {"vocab", "width", "heads", "tokenizer", "layers"}:
+        if not isinstance(config, dict) or config.keys() - {"vocab", "width", "heads", "tokenizer", "layers", "rope_parameters"}:
             raise ValueError("Expected a model config with vocab, width, heads, tokenizer, and layers")
         metadata = {}
         if checkpoint_config is not None:
@@ -81,6 +141,12 @@ class ModelConfig:
             head_dim=metadata.get("head_dim"),
             bias=metadata.get("attention_bias", False),
         )
+        rope = metadata.get("rope_parameters", metadata.get("rope_scaling"))
+        if rope is not None and not isinstance(rope, dict):
+            raise ValueError("Checkpoint RoPE settings must be an object")
+        if rope is not None or "rope_theta" in metadata:
+            rope = {k: metadata[k] for k in ("rope_theta", "partial_rotary_factor") if k in metadata} | (rope or {})
+        defaults["attention"]["rope_parameters"] = config.get("rope_parameters", rope)
         if metadata:
             defaults["moe"].update(
                 experts=metadata.get("n_routed_experts", metadata.get("num_local_experts", metadata.get("num_experts"))),
@@ -102,6 +168,7 @@ class ModelConfig:
             if unknown:
                 raise ValueError(f"Unknown settings for {kind}: {', '.join(sorted(unknown))}")
             settings = defaults[kind] | overrides
+            rope_parameters = settings.pop("rope_parameters", None)
             if metadata and kind in feed_forward:
                 if "intermediate_size" not in metadata and "inner_width" not in overrides:
                     raise ValueError(f"{kind} requires intermediate_size in the checkpoint config")
@@ -128,6 +195,8 @@ class ModelConfig:
                     raise ValueError(f"Invalid {kind}.{name}: {value!r}")
             if kind == "attention" and settings["heads"] % settings["kv_heads"]:
                 raise ValueError("Query heads must be divisible by key/value heads")
+            if kind == "attention":
+                settings.update(resolve_rope(rope_parameters, settings["head_dim"]))
             if kind == "moe" and settings["top_k"] > settings["experts"]:
                 raise ValueError("MoE requires 1 <= top_k <= experts")
             layers.append((kind, settings))
@@ -180,8 +249,17 @@ class ModelConfig:
             if ops[-1:] != ["lm_head"]:
                 ops.append("lm_head")
         layers = []
-        for op in ops:
-            if match := re.fullmatch(r"moe:([0-9]+):([0-9]+)", op):
+        markers = {}
+        depth = 0
+        for index, op in enumerate(ops):
+            if recipe and op == "input" and index > 0 and ops[index - 1] in ("save", "add"):
+                continue  # The operand in "save input" or "add input".
+            if recipe and op in ("save", "add"):
+                if op == "add" and depth == 0:
+                    raise ValueError("'add input' requires a matching 'save input' earlier in the recipe")
+                markers.setdefault(len(layers), []).append(op)
+                depth += 1 if op == "save" else -1
+            elif match := re.fullmatch(r"moe:([0-9]+):([0-9]+)", op):
                 experts, top_k = map(int, match.groups())
                 layers.append({"type": "moe", "experts": experts, "top_k": top_k})
             elif match := re.fullmatch(r"(mlp|swiglu|geglu|geglu_tanh):([0-9]+)", op):
@@ -196,5 +274,7 @@ class ModelConfig:
                     hint = f" Did you mean {matches[0]!r}?" if matches else ""
                     raise ValueError(f"Unknown recipe block {op!r}.{hint}")
                 layers.append(op)
+        if depth:
+            raise ValueError("Each 'save input' requires a matching 'add input'")
         model = cls.from_mapping(dict(config, layers=layers), checkpoint_config=checkpoint_config)
-        return replace(model, parallel_attention_mlp=True) if recipe else model
+        return replace(model, parallel_attention_mlp=True, residual_markers=markers) if recipe else model

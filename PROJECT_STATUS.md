@@ -44,7 +44,9 @@ weights and `tokenizers` for `tokenizer.json`.
    counts. Radium can read Hugging Face-style fields from a checkpoint
    `config.json`, including a nested `text_config`. The recipe still supplies
    the order and number of block occurrences.
-3. **Build the execution plan.** In a `.txt` recipe, adjacent attention and
+3. **Build the execution plan.** A `.txt` recipe can use `save input rmsnorm attention add input`
+   to preserve the input across normalization and add it to the attention update.
+   Inside a `save input`/`add input` pair, blocks execute in order. Outside a pair, adjacent attention and
    dense or gated feed-forward blocks receive the same input. Radium adds
    their updates to the residual once. These are independent branches in the
    model. The runtime currently uses the default device stream.
@@ -62,7 +64,7 @@ weights and `tokenizers` for `tokenizer.json`.
 | Area | Current implementation |
 |---|---|
 | Compiler inputs | Block recipes in `.txt`, legacy `.rad` specs, and Radium JSON configs. Free-form English translation is a future frontend. |
-| Model blocks | Embedding, output projection, RMSNorm, LayerNorm, causal multi-head and grouped-query attention, dense MLP, gated SwiGLU and GeGLU variants, and softmax top-k MoE. MoE currently evaluates every expert before weighting the results. |
+| Model blocks | Embedding, output projection, RMSNorm, LayerNorm, causal multi-head and grouped-query attention with optional config-driven RoPE, dense MLP, gated SwiGLU and GeGLU variants, and softmax top-k MoE. MoE currently evaluates every expert before weighting the results. |
 | Compiler outputs | A standalone Python source file on disk. The internal compile API can also produce a PyTorch FX graph for inspection and testing. |
 | Checkpoints | PyTorch state dicts, single safetensors files, and sharded safetensors. `--weight-map` maps names and can concatenate tensors such as separate Q, K, and V projections. The tensors must match the compiled architecture and use a supported floating-point dtype. |
 | Tokenizer | Automatic lookup of `tokenizer.json` beside the checkpoint, with an explicit `--tokenizer` override and a byte-mode demo fallback. Prompts use plain text. |
@@ -72,7 +74,9 @@ weights and `tokenizers` for `tokenizer.json`.
 The CPU tests exercised the installed `radium` command, generated model
 execution, parallel residual math, checkpoint loading and mapping, and
 tokenizer discovery. Some SGLang call paths were exercised with CPU stand-ins.
-Native CUDA execution on the RTX 4080 remains unverified.
+The standalone SGLang RoPE kernel matched PyTorch on an RTX 4080 SUPER for
+both split-half and interleaved rotation. Full-engine CUDA inference still
+needs verification.
 
 ## Inkling 2 Mini end test
 

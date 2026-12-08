@@ -2,7 +2,10 @@
 
 import argparse
 import json
+import subprocess
+import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 from torch import nn
@@ -18,14 +21,21 @@ from model_export import write_model
 
 
 class ModelGraph(nn.Sequential):
-    def __init__(self, layers, groups):
+    def __init__(self, layers, steps):
         super().__init__(*layers)
-        self.groups = tuple(groups)
+        self.steps = tuple(steps)
 
     def forward(self, token_ids):
         hidden = token_ids
-        for group in self.groups:
-            if len(group) == 1:
+        saved = []
+        for action, group in self.steps:
+            if action == "save":
+                saved.append(hidden)
+            elif action == "add":
+                hidden = saved.pop() + hidden
+            elif action == "update":
+                hidden = self[group[0]].residual_update(hidden)
+            elif action == "layer":
                 hidden = self[group[0]](hidden)
             else:
                 first, second = group
@@ -67,7 +77,7 @@ def layer_constructors(config: ModelConfig, backend: str):
 
 def compile_model(config: ModelConfig, *, backend: str = "torch") -> tuple[torch.fx.GraphModule, int]:
     layers = [constructor(*args, **kwargs) for constructor, args, kwargs in layer_constructors(config, backend)]
-    return torch.fx.symbolic_trace(ModelGraph(layers, config.layer_groups()).eval()), config.vocab
+    return torch.fx.symbolic_trace(ModelGraph(layers, config.execution_steps()).eval()), config.vocab
 
 
 def compile_spec(source: str, *, backend: str = "torch", checkpoint_config=None) -> tuple[torch.fx.GraphModule, int]:
@@ -79,23 +89,80 @@ def compile_recipe(source: str, *, backend: str = "torch", checkpoint_config=Non
     return compile_model(config, backend=backend)
 
 
+def launch_prompt(config, backend, checkpoint, weight_map, *, max_new_tokens=None, top_p=None):
+    with TemporaryDirectory(prefix="radium-") as build:
+        engine = Path(build) / "model.py"
+        write_model(engine, config, backend, layer_constructors(config, backend))
+        command = [sys.executable, str(engine), "--checkpoint", str(checkpoint)]
+        for flag, value in (("--weight-map", weight_map), ("--max-new-tokens", max_new_tokens), ("--top-p", top_p)):
+            if value is not None:
+                command.extend([flag, str(value)])
+        print(f"Loading weights from {checkpoint} …", flush=True)
+        return subprocess.run(command).returncode
+
+
+def recipe_weight_map(recipe):
+    path = recipe.with_name("weight-map.json")
+    return path if path.is_file() else None
+
+
+def run_recipe(arguments):
+    parser = argparse.ArgumentParser(prog="radium run", description="Compile a recipe and open its text prompt.")
+    parser.add_argument("folder", nargs="?", type=Path, default=Path.cwd(), help="Folder containing architecture.txt")
+    parser.add_argument("--checkpoint", type=Path, help="Override the checkpoint directory")
+    parser.add_argument("--backend", choices=("torch", "sgl"), default="torch")
+    args = parser.parse_args(arguments)
+    folder = args.folder.resolve()
+    recipe = folder / "architecture.txt"
+    if not recipe.is_file():
+        parser.error(f"Could not find {recipe}. Pass the folder containing architecture.txt.")
+    checkpoint = args.checkpoint
+    if checkpoint is None:
+        candidates = (folder, folder / "models", folder.parent / "models")
+        weight_files = ("model.safetensors", "model.safetensors.index.json")
+        checkpoint = next((path for path in candidates if (path / "config.json").is_file()
+                           and any((path / name).is_file() for name in weight_files)), None)
+    if checkpoint is None or not (checkpoint / "config.json").is_file():
+        parser.error("Could not find a checkpoint. Pass --checkpoint PATH to the folder containing config.json and its weights.")
+    try:
+        metadata = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
+        config = ModelConfig.from_spec(recipe.read_text(encoding="utf-8"), checkpoint_config=metadata, recipe=True)
+        return launch_prompt(config, args.backend, checkpoint, recipe_weight_map(recipe))
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["run"]:
+        return run_recipe(sys.argv[2:])
+    parser = argparse.ArgumentParser(description=__doc__, epilog="To compile and open a prompt: radium run MODEL_FOLDER")
     parser.add_argument("spec", type=Path, help="Radium .txt recipe, .json model config, or .rad spec")
     parser.add_argument("tokens", nargs="*", type=int)
     parser.add_argument("--text", help="UTF-8 prompt for a spec starting with tokenizer")
-    parser.add_argument("--checkpoint", type=Path, help="PyTorch or safetensors checkpoint")
+    weights = parser.add_mutually_exclusive_group()
+    weights.add_argument("--weights", type=Path, help="Compile and run with a weights file, shard index, or checkpoint folder")
+    weights.add_argument("--checkpoint", type=Path, help="PyTorch or safetensors checkpoint")
     parser.add_argument("--weight-map", type=Path, help="JSON mapping from Radium names to checkpoint names")
     parser.add_argument("--model-config", type=Path, help="Checkpoint config.json for layer dimensions")
     parser.add_argument("--compile-only", action="store_true", help="Generate a standalone model.py without allocating weights")
-    parser.add_argument("--max-new-tokens", type=int, default=1)
+    parser.add_argument("--max-new-tokens", type=int)
     parser.add_argument("--backend", choices=("torch", "sgl"), default="torch")
     parser.add_argument("--top-p", type=float, help="Enable nucleus sampling with 0 < p <= 1")
     args = parser.parse_intermixed_args()
     torch.manual_seed(0)
     try:
+        if args.weights is not None:
+            if not args.weights.exists():
+                raise ValueError(f"Weights not found: {args.weights}")
+            args.checkpoint = args.weights
+            directory = args.weights if args.weights.is_dir() else args.weights.parent
+            adjacent_config = directory / "config.json"
+            if args.model_config is None and adjacent_config.is_file():
+                args.model_config = adjacent_config
+            if args.weight_map is None:
+                args.weight_map = recipe_weight_map(args.spec)
         if args.weight_map is not None and args.checkpoint is None:
-            raise ValueError("--weight-map requires --checkpoint")
+            raise ValueError("--weight-map requires --weights or --checkpoint")
         source = args.spec.read_text(encoding="utf-8")
         checkpoint_config = None
         if args.model_config is not None:
@@ -120,6 +187,11 @@ def main():
                 raise ValueError("The generated model.py would overwrite an input file")
             write_model(output, config, args.backend, layer_constructors(config, args.backend))
             return
+        if args.weights is not None and args.text is None and not args.tokens:
+            return launch_prompt(config, args.backend, args.weights, args.weight_map,
+                                 max_new_tokens=args.max_new_tokens, top_p=args.top_p)
+        if args.max_new_tokens is None:
+            args.max_new_tokens = 1
         graph, vocab = compile_model(config, backend=args.backend)
         if args.text is not None:
             if args.tokens or config.tokenizer != "byte":
@@ -162,4 +234,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

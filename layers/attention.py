@@ -3,15 +3,18 @@ from torch import nn
 from torch.nn import functional as F
 
 from .sglang import sgl_attention
+from .rotary import apply_rotary
 
 
 torch.fx.wrap("sgl_attention")
+torch.fx.wrap("apply_rotary")
 
 
 class Attention(nn.Module):
     def __init__(
         self, width: int, heads: int, backend: str = "torch",
         *, bias: bool = False, kv_heads: int = None, head_dim: int = None,
+        rotary_frequencies=(), rotary_interleaved=False,
     ):
         super().__init__()
         self.heads = heads
@@ -20,6 +23,8 @@ class Attention(nn.Module):
         self.query_width = self.heads * self.head_width
         self.kv_width = self.kv_heads * self.head_width
         self.backend = backend
+        self.rotary_frequencies = rotary_frequencies
+        self.rotary_interleaved = rotary_interleaved
         self.qkv = nn.Linear(width, self.query_width + 2 * self.kv_width, bias=bias)
         self.output = nn.Linear(self.query_width, width, bias=bias)
 
@@ -29,8 +34,12 @@ class Attention(nn.Module):
     def residual_update(self, hidden):
         batch, length, _ = hidden.shape
         query, key, value = self.qkv(hidden).split((self.query_width, self.kv_width, self.kv_width), dim=-1)
-        query = query.reshape(batch, length, self.heads, self.head_width).transpose(1, 2)
-        key = key.reshape(batch, length, self.kv_heads, self.head_width).transpose(1, 2)
+        query = query.reshape(batch, length, self.heads, self.head_width)
+        key = key.reshape(batch, length, self.kv_heads, self.head_width)
+        if self.rotary_frequencies:
+            query, key = apply_rotary(query, key, self.rotary_frequencies, self.rotary_interleaved, self.backend)
+        query = query.transpose(1, 2)
+        key = key.transpose(1, 2)
         value = value.reshape(batch, length, self.kv_heads, self.head_width).transpose(1, 2)
         if self.backend == "sgl":
             attended = sgl_attention(query, key, value)

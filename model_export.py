@@ -9,6 +9,8 @@ from torch import nn
 
 from checkpoint import check_checkpoint_keys, load_checkpoint, read_checkpoint_tensors, read_safetensors
 from layers import sglang
+from layers.attention import Attention
+from layers.rotary import apply_rotary
 from layers.kernels.sglang import KERNEL_FAMILIES, load_kernel_family, load_sgl_kernels
 from layers.sampling import sample_token
 
@@ -133,7 +135,7 @@ def write_model(path, config, backend, constructors):
             "from importlib import import_module\nfrom types import ModuleType",
             f"KERNEL_FAMILIES = {KERNEL_FAMILIES!r}",
             *(getsource(helper) for helper in (
-                load_sgl_kernels, load_kernel_family, sglang.sgl_attention, sglang.sgl_rmsnorm,
+                load_sgl_kernels, load_kernel_family, sglang.sgl_rotary, sglang.sgl_attention, sglang.sgl_rmsnorm,
                 sglang.sgl_gated_activation, sglang.sgl_moe_route, sglang.sgl_sample_top_p,
             )),
         ]
@@ -145,6 +147,8 @@ def write_model(path, config, backend, constructors):
         if getattr(nn, name, None) is constructor:
             name = f"nn.{name}"
         elif constructor not in included:
+            if constructor is Attention:
+                definitions.append(getsource(apply_rotary))
             definitions.append(getsource(constructor))
             included.add(constructor)
         parameters = [repr(value) for value in args]
@@ -152,8 +156,16 @@ def write_model(path, config, backend, constructors):
         layer_calls.append(f"{name}({', '.join(parameters)}),")
 
     forward = ["hidden = token_ids"]
-    for group in config.layer_groups():
-        if len(group) == 1:
+    if config.residual_markers:
+        forward.append("saved = []")
+    for action, group in config.execution_steps():
+        if action == "save":
+            forward.append("saved.append(hidden)")
+        elif action == "add":
+            forward.append("hidden = saved.pop() + hidden")
+        elif action == "update":
+            forward.append(f"hidden = self[{group[0]}].residual_update(hidden)")
+        elif action == "layer":
             forward.append(f"hidden = self[{group[0]}](hidden)")
         else:
             first, second = group
