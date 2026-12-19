@@ -16,3 +16,4 @@ pytorch_model*.bin
 
 # Standalone engine emitted by the compiler
 model.py
+*-engine.py

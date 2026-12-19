@@ -10,4 +10,7 @@ elif [ -x "$root/.venv/bin/python" ]; then
 else
     python=python3
 fi
-exec "$python" "$root/radium.py" run "$@"
+case "${1:-}" in
+    ""|-*) set -- . "$@" ;;
+esac
+exec "$python" "$root/radium.py" "$@"

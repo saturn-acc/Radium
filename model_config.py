@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import dataclass, field, replace
@@ -123,9 +124,13 @@ class ModelConfig:
 
         defaults = {
             "embedding": {},
-            "lm_head": {"bias": False},
-            "attention": {"heads": heads, "kv_heads": None, "head_dim": None, "bias": False},
+            "lm_head": {"bias": False, "output_multiplier": 1.0, "softcap": None},
+            "attention": {"heads": heads, "kv_heads": None, "head_dim": None, "bias": False,
+                          "sliding_window": None, "gated": False, "qk_norm": False,
+                          "qk_norm_eps": metadata.get("rms_norm_eps", 1e-5), "query_scale": 1.0},
             "rmsnorm": {"eps": metadata.get("rms_norm_eps")},
+            "centered_rmsnorm": {"eps": metadata.get("rms_norm_eps", 1e-5)},
+            "scaleless_rmsnorm": {"eps": metadata.get("rms_norm_eps", 1e-5)},
             "layernorm": {"eps": metadata.get("layer_norm_eps", 1e-5)},
             "moe": {"experts": 4, "top_k": 2, "inner_width": 4 * width, "expert_bias": True, "router_bias": False},
         }
@@ -141,6 +146,9 @@ class ModelConfig:
             head_dim=metadata.get("head_dim"),
             bias=metadata.get("attention_bias", False),
         )
+        if metadata.get("model_type") == "qwen2":
+            # Qwen2 has biases on Q, K and V, but no output projection bias.
+            defaults["attention"]["qkv_bias"] = True
         rope = metadata.get("rope_parameters", metadata.get("rope_scaling"))
         if rope is not None and not isinstance(rope, dict):
             raise ValueError("Checkpoint RoPE settings must be an object")
@@ -161,9 +169,18 @@ class ModelConfig:
         for index, entry in enumerate(entries):
             entry = {"type": entry} if isinstance(entry, str) else entry
             kind = entry.get("type") if isinstance(entry, dict) else None
+            if kind == "gated_attention":
+                if "gated" in entry:
+                    raise ValueError("gated_attention already implies gated=true")
+                kind = "attention"
+                entry = dict(entry, gated=True)
             if not isinstance(kind, str) or kind not in defaults:
                 raise ValueError(f"Unsupported block at layer {index + 1}: {kind}")
             overrides = {key: value for key, value in entry.items() if key != "type"}
+            if kind == "attention" and "rope_theta" in overrides:
+                if "rope_parameters" in overrides:
+                    raise ValueError("Specify only one of rope_theta and rope_parameters")
+                overrides["rope_parameters"] = {"rope_theta": overrides.pop("rope_theta")}
             unknown = overrides.keys() - defaults[kind].keys()
             if unknown:
                 raise ValueError(f"Unknown settings for {kind}: {', '.join(sorted(unknown))}")
@@ -181,11 +198,13 @@ class ModelConfig:
                         raise ValueError("Width must be divisible by attention heads when head_dim is omitted")
                     settings["head_dim"] = width // query_heads
             for name, value in settings.items():
-                if name == "eps":
+                if name in ("sliding_window", "softcap") and value is None:
+                    continue
+                if name in ("eps", "qk_norm_eps", "query_scale", "output_multiplier", "softcap"):
                     if kind == "rmsnorm" and value is None:
                         continue
                     valid = type(value) in (int, float) and 0 < value < math.inf
-                elif name.endswith("bias"):
+                elif name.endswith("bias") or name in ("gated", "qk_norm"):
                     valid = type(value) is bool
                 elif name == "activation":
                     valid = value in ("silu", "gelu", "gelu_new", "relu")
@@ -231,6 +250,7 @@ class ModelConfig:
                 raise ValueError("Dimensions must be positive and width must be divisible by heads")
             config.update(vocab=vocab, width=width, heads=heads)
         ops = " ".join(lines).split()
+        options = []
         if recipe:
             aliases = {
                 "rms_norm": "rmsnorm",
@@ -238,16 +258,34 @@ class ModelConfig:
                 "layer_norm": "layernorm",
                 "attentuon": "attention",
             }
-            ops = [aliases.get(op.lower(), op.lower()) for op in ops]
+            words, ops = ops, []
+            for word in words:
+                key, sep, value = word.partition("=")
+                if not sep:
+                    ops.append(aliases.get(word.lower(), word.lower()))
+                    options.append({})
+                    continue
+                if not ops or ops[-1] in ("tokenizer", "save", "add", "input"):
+                    raise ValueError(f"Expected a block before {word!r}")
+                settings = options[-1]
+                if key in settings or key == "type":
+                    raise ValueError(f"Invalid or repeated block setting: {key}")
+                try:
+                    settings[key] = json.loads(value)
+                except json.JSONDecodeError as error:
+                    raise ValueError(f"Expected a JSON value in {word!r}") from error
         if ops[:1] == ["tokenizer"]:
             if not recipe:
                 config["tokenizer"] = "byte"
             ops = ops[1:]
+            options = options[1:]
         if recipe:
             if not ops or ops[:1] != ["embedding"]:
                 ops.insert(0, "embedding")
+                options.insert(0, {})
             if ops[-1:] != ["lm_head"]:
                 ops.append("lm_head")
+                options.append({})
         layers = []
         markers = {}
         depth = 0
@@ -265,7 +303,8 @@ class ModelConfig:
             elif match := re.fullmatch(r"(mlp|swiglu|geglu|geglu_tanh):([0-9]+)", op):
                 layers.append({"type": match[1], "inner_width": int(match[2])})
             else:
-                names = ("embedding", "rmsnorm", "layernorm", "attention", "moe", "mlp",
+                names = ("embedding", "rmsnorm", "centered_rmsnorm", "scaleless_rmsnorm",
+                         "layernorm", "attention", "gated_attention", "moe", "mlp",
                          "swiglu", "geglu", "geglu_tanh", "lm_head")
                 if recipe and op not in names:
                     if op == "tokenizer":
@@ -274,6 +313,14 @@ class ModelConfig:
                     hint = f" Did you mean {matches[0]!r}?" if matches else ""
                     raise ValueError(f"Unknown recipe block {op!r}.{hint}")
                 layers.append(op)
+            if recipe and options[index]:
+                layer = layers[-1]
+                if isinstance(layer, str):
+                    layer = {"type": layer}
+                settings = options[index]
+                if settings.keys() & layer.keys():
+                    raise ValueError(f"Repeated block setting on {op}")
+                layers[-1] = layer | settings
         if depth:
             raise ValueError("Each 'save input' requires a matching 'add input'")
         model = cls.from_mapping(dict(config, layers=layers), checkpoint_config=checkpoint_config)

@@ -11,7 +11,7 @@ def load_checkpoint(model, checkpoint, weight_map=None):
     expected = model.state_dict()
     mapping = {key: key for key in expected}
     if weight_map is not None:
-        mapping = json.loads(weight_map.read_text(encoding="utf-8"))
+        mapping = weight_map if isinstance(weight_map, dict) else json.loads(weight_map.read_text(encoding="utf-8"))
         if not isinstance(mapping, dict) or mapping.keys() != expected.keys():
             raise ValueError("Weight-map keys must match the model's state dict exactly")
 
@@ -39,7 +39,9 @@ def load_checkpoint(model, checkpoint, weight_map=None):
         if tensor.shape != target.shape:
             raise ValueError(f"Weight {name}: expected {tuple(target.shape)}, got {tuple(tensor.shape)}")
         state[name] = tensor
-    model.load_state_dict(state, strict=True)
+    # A model built on meta has no parameter storage. Bind the checkpoint
+    # tensors directly to retain their dtype and memory-mapped storage.
+    model.load_state_dict(state, strict=True, assign=all(t.is_meta for t in expected.values()))
 
 
 def read_checkpoint_tensors(checkpoint, required, *, exact):

@@ -1,15 +1,18 @@
 """Emit a standalone Python inference model from a resolved Radium recipe."""
 
 from inspect import getsource
+from os.path import relpath
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from textwrap import indent
 
 from torch import nn
 
+from radium_ui import Terminal
 from checkpoint import check_checkpoint_keys, load_checkpoint, read_checkpoint_tensors, read_safetensors
-from layers import sglang
-from layers.attention import Attention
+from layers import atomic, sglang
+from layers.attention import Attention, windowed_attention
+from layers.normalization import VariantRMSNorm
 from layers.rotary import apply_rotary
 from layers.kernels.sglang import KERNEL_FAMILIES, load_kernel_family, load_sgl_kernels
 from layers.sampling import sample_token
@@ -58,23 +61,68 @@ def load_tokenizer(checkpoint, tokenizer_path, vocab_size):
     return tokenizer
 
 
+def print_run_command(engine, arguments):
+    import shlex
+    import shutil
+    import sys
+
+    path = Path(engine).absolute()
+    filename = path.name if path.parent == Path.cwd() else str(path)
+    if filename.startswith("-"):
+        filename = "./" + filename
+    ui = Terminal()
+    if ui.active:
+        ui.line(("─" * ui.width, "edge"))
+        ui.line(("  Run the saved engine with", "muted"))
+    else:
+        print("\nRun the saved engine with")
+    activate = Path(sys.prefix) / "bin" / "activate"
+    python_dir = Path(shutil.which("python3") or "").parent
+    if sys.prefix != sys.base_prefix and python_dir != activate.parent and activate.is_file():
+        if activate.is_relative_to(Path.cwd()):
+            activate = activate.relative_to(Path.cwd())
+        print(ui.ink(shlex.join(["source", str(activate)])))
+    print(ui.ink(shlex.join(["python3", filename, *arguments])))
+
+
 def run_model():
+    from time import perf_counter
+
     parser = argparse.ArgumentParser(description="Run the generated Radium inference model.")
+    parser.add_argument("--chat", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("tokens", type=int, nargs="*")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--weight-map", type=Path)
     parser.add_argument("--tokenizer", type=Path, help="Tokenizer JSON file or directory")
+    parser.add_argument("--native-weights", action="store_true", help="Keep the checkpoint dtype on CPU")
     parser.add_argument("--max-new-tokens", type=int)
     parser.add_argument("--top-p", type=float)
     args = parser.parse_args()
+    if args.checkpoint is None and DEFAULT_CHECKPOINT is not None:
+        directory = Path(__file__).resolve().parent
+        args.checkpoint = directory / DEFAULT_CHECKPOINT
+        if args.weight_map is None and DEFAULT_WEIGHT_MAP is not None:
+            args.weight_map = (DEFAULT_WEIGHT_MAP if isinstance(DEFAULT_WEIGHT_MAP, dict)
+                               else directory / DEFAULT_WEIGHT_MAP)
     if args.weight_map is not None and args.checkpoint is None:
         parser.error("--weight-map requires --checkpoint")
+    if args.native_weights and (args.checkpoint is None or BACKEND != "torch"):
+        parser.error("--native-weights requires a checkpoint and the torch backend")
+    ui = Terminal()
+    if ui.active:
+        ui.header("Inference", Path(__file__).name.removesuffix("-engine.py"))
+        if not args.tokens or args.tokenizer is not None:
+            ui.stage("Reading tokenizer")
+    elif not args.tokens and args.checkpoint is not None:
+        print(f"Loading weights from {args.checkpoint} …", flush=True)
     tokenizer = None
     if not args.tokens or args.tokenizer is not None:
         try:
             tokenizer = load_tokenizer(args.checkpoint, args.tokenizer, VOCAB_SIZE)
         except ValueError as error:
+            ui.stage()
             parser.error(str(error))
+        ui.stage()
     if not args.tokens and tokenizer is None and VOCAB_SIZE != 256:
         parser.error("Interactive text requires tokenizer.json. Place it beside the checkpoint or pass --tokenizer.")
     max_new_tokens = args.max_new_tokens
@@ -84,29 +132,66 @@ def run_model():
         parser.error("--max-new-tokens must be a positive integer")
     if args.top_p is not None and not 0 < args.top_p <= 1:
         parser.error("--top-p must be greater than zero and at most one")
+    if BACKEND == "mps" and not torch.backends.mps.is_available():
+        parser.error("MPS requested but no Apple GPU is available to PyTorch")
+    if BACKEND == "atomic":
+        try:
+            require_atomic()
+        except RuntimeError as error:
+            ui.stage()
+            parser.error(str(error))
+    if ui.active:
+        ui.stage("Building model")
     torch.manual_seed(0)
-    model = Model().eval()
+    with torch.device("meta" if args.native_weights else "cpu"):
+        model = Model().eval()
     if args.checkpoint is not None:
+        if ui.active:
+            ui.stage("Loading weights · " + args.checkpoint.name)
         try:
             load_checkpoint(model, args.checkpoint, args.weight_map)
         except (OSError, ValueError, RuntimeError) as error:
+            ui.stage()
             parser.error(str(error))
-    if BACKEND == "sgl":
+    ui.stage()
+    if ui.active and BACKEND != "torch":
+        ui.stage("Preparing " + BACKEND)
+    if BACKEND in ("atomic", "mps"):
+        model.to(device="mps", dtype=torch.float32)
+        if not ui.active:
+            print(f"Inference device: {next(model.parameters()).device} ({BACKEND})", file=sys.stderr)
+    elif BACKEND == "sgl":
+        ui.stage()
         if not torch.version.cuda or not torch.cuda.is_available():
             parser.error("The sgl backend requires NVIDIA CUDA")
         if torch.cuda.get_device_capability()[0] not in (8, 9):
             parser.error("The sgl backend requires an NVIDIA SM 8.x or 9.x GPU")
         model.to(device="cuda", dtype=torch.float16)
+    ui.stage()
+    if ui.active:
+        ui.facts([("Backend", BACKEND), ("Device", next(model.parameters()).device),
+                  ("Limit", f"{max_new_tokens} tokens"),
+                  ("Sampling", "greedy" if args.top_p is None else f"top-p {args.top_p}")])
+        ui.facts([("Weights", args.checkpoint.name if args.checkpoint else "Random · test only")])
+        ui.line(("─" * ui.width, "edge"))
     if args.tokens:
         print(generate(model, args.tokens, max_new_tokens, top_p=args.top_p))
         return
 
-    if args.checkpoint is None:
-        print("Using random weights. Output is for testing.")
-    print("Enter a prompt, or type /exit to quit.")
+    if ui.active:
+        ui.line(("  Enter a prompt", "muted"), ("   /exit", "text"), (" to quit", "muted"))
+    else:
+        if args.checkpoint is None:
+            print("Using random weights. Output is for testing.")
+        print("Enter a prompt, or type /exit to quit.")
     while True:
         try:
-            prompt = input("You: ")
+            if ui.active:
+                print()
+                print(ui.ink("  You  ", "title") + ui.ink("› ", "lime"), end="", flush=True)
+                prompt = input()
+            else:
+                prompt = input("You: ")
         except (EOFError, KeyboardInterrupt):
             print()
             break
@@ -118,19 +203,48 @@ def run_model():
         if not tokens:
             print("The tokenizer produced no tokens. Try another prompt.")
             continue
-        reply = generate(model, tokens, max_new_tokens, top_p=args.top_p)
+        if ui.active:
+            ui.stage("Generating")
+        start = perf_counter()
+        try:
+            reply = generate(model, tokens, max_new_tokens, top_p=args.top_p)
+        except KeyboardInterrupt:
+            print()
+            break
+        finally:
+            ui.stage()
+        seconds = perf_counter() - start
         decoded = bytes(reply).decode("utf-8", errors="replace") if tokenizer is None else tokenizer.decode(reply)
         display = "".join(char if char.isprintable() or char in "\n\t" else "�" for char in decoded)
-        print(f"Model: {display}")
+        if ui.active:
+            ui.response(display, len(reply), seconds)
+        else:
+            print(f"Model: {display}")
+    print_run_command(__file__, [arg for arg in sys.argv[1:] if arg != "--chat"])
 
 
-def write_model(path, config, backend, constructors):
+def write_model(path, config, backend, constructors, *, checkpoint=None, weight_map=None):
+    def relative(value):
+        return relpath(value.resolve(), path.parent.resolve()) if value is not None else None
+
     definitions = [
         '"""Generated by Radium. Recompile the recipe to update this file."""',
-        "import argparse\nimport json\nfrom pathlib import Path\n\nimport torch\nfrom torch import nn\nfrom torch.nn import functional as F",
+        "import argparse\nimport json\nimport sys\nfrom pathlib import Path\n\nimport torch\nfrom torch import nn\nfrom torch.nn import functional as F",
         f"VOCAB_SIZE = {config.vocab!r}\nBACKEND = {backend!r}",
+        f"DEFAULT_CHECKPOINT = {relative(checkpoint)!r}\n"
+        f"DEFAULT_WEIGHT_MAP = {weight_map if isinstance(weight_map, dict) else relative(weight_map)!r}",
     ]
-    if backend == "sgl":
+    if backend == "atomic":
+        definitions += [
+            "from functools import lru_cache",
+            f"def atomic_source():\n    return {atomic.atomic_source()!r}",
+            *(getsource(helper) for helper in (
+                atomic.require_atomic, atomic.atomic_library, atomic.atomic_buffer, atomic.atomic_norm,
+                atomic.atomic_gate, atomic.atomic_rotary, atomic.atomic_attention,
+                atomic.atomic_route, atomic.atomic_moe_sum, atomic.atomic_argmax,
+            )),
+        ]
+    elif backend == "sgl":
         definitions += [
             "from importlib import import_module\nfrom types import ModuleType",
             f"KERNEL_FAMILIES = {KERNEL_FAMILIES!r}",
@@ -149,6 +263,10 @@ def write_model(path, config, backend, constructors):
         elif constructor not in included:
             if constructor is Attention:
                 definitions.append(getsource(apply_rotary))
+                definitions.append(getsource(windowed_attention))
+                if VariantRMSNorm not in included:
+                    definitions.append(getsource(VariantRMSNorm))
+                    included.add(VariantRMSNorm)
             definitions.append(getsource(constructor))
             included.add(constructor)
         parameters = [repr(value) for value in args]
@@ -191,6 +309,8 @@ def write_model(path, config, backend, constructors):
         getsource(sample_token),
         getsource(generate),
         getsource(load_tokenizer),
+        getsource(Terminal),
+        getsource(print_run_command),
         getsource(run_model),
         'if __name__ == "__main__":\n    run_model()',
     ]
