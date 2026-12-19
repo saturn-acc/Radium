@@ -13,6 +13,27 @@ from radium import compile_model, layer_constructors
 
 
 class RotaryTests(unittest.TestCase):
+    def test_attention_projection_bias_from_checkpoint(self):
+        for model_type, bias, qkv_bias in (("qwen2", False, True),
+                                           ("llama", False, False),
+                                           ("llama", True, True)):
+            with self.subTest(model_type=model_type, bias=bias):
+                metadata = dict(model_type=model_type, vocab_size=32, hidden_size=16,
+                                num_attention_heads=4, num_key_value_heads=2,
+                                rope_theta=10000, attention_bias=bias)
+                config = ModelConfig.from_mapping(
+                    {"layers": ["embedding", "attention", "lm_head"]}, checkpoint_config=metadata)
+                graph, _ = compile_model(config)
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "model.py"
+                    write_model(path, config, "torch", layer_constructors(config, "torch"))
+                    model = runpy.run_path(str(path))["Model"]()
+                self.assertEqual(model[1].qkv.bias is not None, qkv_bias)
+                self.assertEqual(model[1].output.bias is not None, bias)
+                model.load_state_dict(graph.state_dict())
+                ids = torch.tensor([[1, 2, 3]])
+                torch.testing.assert_close(model(ids), graph(ids))
+
     def test_frequency_scaling_from_config(self):
         # The three frequencies exercise the high, blended and low bands.
         params = dict(rope_theta=1000, rope_type="llama3", factor=4,
