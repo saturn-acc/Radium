@@ -17,17 +17,21 @@ def sgl_rotary(query, key, positions, cos, sin, interleaved):
     return q.reshape_as(query), k.reshape_as(key)
 
 
-def sgl_attention(query, key, value):
+def sgl_attention(query, key, value, sliding_window=None):
     # The entire prefix is already present in K and V.
+    # FlashAttention uses an inclusive left radius, Radium counts the current token.
+    options = {} if sliding_window is None else {"window_size": (sliding_window - 1, 0)}
     return load_kernel_family("flash_attn").flash_attn_with_kvcache(
         query.transpose(1, 2),
         key.transpose(1, 2),
         value.transpose(1, 2),
         causal=True,
+        **options,
     ).transpose(1, 2)
 
 
 def sgl_rmsnorm(hidden, weight, eps=None):
+    weight = hidden.new_ones(hidden.size(-1)) if weight is None else weight.to(hidden.dtype)
     flat = hidden.reshape(-1, weight.numel()).contiguous()
     eps = torch.finfo(hidden.dtype).eps if eps is None else eps
     normalized = load_sgl_kernels().rmsnorm(flat, weight, eps)

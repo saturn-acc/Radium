@@ -1,10 +1,13 @@
 import torch
 
+from .atomic import atomic_rotary
 from .sglang import sgl_rotary
 
 
 def apply_rotary(query, key, frequencies, interleaved, backend):
     """Rotate projected Q and K with shape [batch, sequence, heads, head_dim]."""
+    if backend == "atomic":
+        return atomic_rotary(query, key, frequencies, interleaved)
     positions = torch.arange(query.size(1), device=query.device)
     inverse = torch.tensor(frequencies, device=query.device, dtype=torch.float32)
     angles = torch.outer(positions.float(), inverse)
@@ -12,12 +15,14 @@ def apply_rotary(query, key, frequencies, interleaved, backend):
     if backend == "sgl":
         return sgl_rotary(query, key, positions, cos, sin, interleaved)
 
-    cos = cos[None, :, None, :]
-    sin = sin[None, :, None, :]
+    # Compute angles in float32, then rotate at the projection precision.
+    # Rounding only after the multiply-add changes bfloat16 attention scores.
+    cos = cos[None, :, None, :].to(query.dtype)
+    sin = sin[None, :, None, :].to(query.dtype)
     dim = 2 * len(frequencies)
 
     def rotate(tensor):
-        prefix = tensor[..., :dim].float()
+        prefix = tensor[..., :dim]
         if interleaved:
             first, second = prefix[..., ::2], prefix[..., 1::2]
         else:

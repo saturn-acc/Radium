@@ -2,9 +2,11 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .atomic import atomic_gate
 from .sglang import sgl_gated_activation
 
 
+torch.fx.wrap("atomic_gate")
 torch.fx.wrap("sgl_gated_activation")
 
 
@@ -43,6 +45,8 @@ class GatedFeedForward(nn.Module):
         projected = self.gate_and_value(hidden)
         if self.backend == "sgl":
             activated = sgl_gated_activation(projected, self.activation)
+        elif self.backend == "atomic" and self.activation in ("swiglu", "geglu_tanh"):
+            activated = atomic_gate(projected, self.activation)
         else:
             gate, value = projected.chunk(2, dim=-1)
             if self.activation == "swiglu":
