@@ -34,6 +34,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # --notes-from-tag reads the local checkout and cannot be used with --repo.
           gh release create "$GITHUB_REF_NAME" dist/install.sh dist/*.whl \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --verify-tag --latest \
             --title "Radium $GITHUB_REF_NAME" --notes-from-tag
