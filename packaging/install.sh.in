@@ -41,13 +41,21 @@ install_radium() (
     mv -f "$staged" "$assets/$wheel"
     "$uv" tool install --python 3.12 --reinstall-package radium-compiler "$assets/$wheel"
     bin_dir=$("$uv" tool dir --bin)
-    "$bin_dir/radium" --list >/dev/null
+    installed=$("$bin_dir/radium" --version)
+    if [ "$installed" != "Radium $tag" ]; then
+        echo "Expected Radium $tag at $bin_dir/radium, got $installed." >&2
+        exit 1
+    fi
     case ":$PATH:" in
         *":$bin_dir:"*) ;;
         *) "$uv" tool update-shell
            echo "Open a new terminal, or use $bin_dir/radium in this one." ;;
     esac
     echo "Radium $tag is ready."
+    active=$(command -v radium || true)
+    if [ -n "$active" ] && [ ! "$active" -ef "$bin_dir/radium" ]; then
+        echo "Your shell still selects $active. Use $bin_dir/radium or activate the new environment." >&2
+    fi
 )
 
 # Keep the entry point last so a partial curl download cannot start the install.

@@ -31,8 +31,12 @@ environment. These commands assume Bash or Zsh and the default uv tool directory
 ```sh
 curl -fsSL https://github.com/saturn-acc/Radium/releases/latest/download/install.sh | sh
 source "$HOME/.local/share/uv/tools/radium-compiler/bin/activate"
-radium --help
+radium --version
 ```
+
+To upgrade an existing curl installation, rerun the same commands. The installer
+checks the wheel checksum and the installed version. Your Hugging Face cache
+stays in place.
 
 Repeat the `source` line in each new terminal so `radium`, `hf` and `python3`
 use the same environment. If you configured a custom uv tool directory,
@@ -41,12 +45,11 @@ use `source "$(uv tool dir)/radium-compiler/bin/activate"`.
 <details>
 <summary>Install from source or use an existing checkout</summary>
 
-Choose this option for the repository examples and tests. The `atomic-chat`
-branch includes the model-folder compiler. If you already have a checkout
-with that compiler, start with `sh setup` in the repository root.
+Choose this option for the repository examples and tests. If you already
+have an up-to-date checkout, start with `sh setup` in the repository root.
 
 ```sh
-git clone --branch atomic-chat https://github.com/saturn-acc/Radium.git
+git clone https://github.com/saturn-acc/Radium.git
 cd Radium
 sh setup
 source .venv/bin/activate
@@ -320,13 +323,12 @@ them. Missing settings can leave rotary embeddings disabled.
 <details>
 <summary>Qwen3.5 text decoding and reusable sequence blocks</summary>
 
-This section requires a source checkout containing `layers/delta.py`.
-The v0.2.0 release predates Qwen3.5 support. From the updated repository
-root, activate the checkout and compile the cached
+Qwen3.5 text support requires Radium v0.3.0 or later. After activating
+the environment from the quickstart, check your version and compile the cached
 [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) text decoder.
 
 ```sh
-source .venv/bin/activate
+radium --version
 radium Qwen/Qwen3.5-9B --backend atomic
 ```
 

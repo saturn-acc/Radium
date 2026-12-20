@@ -1,0 +1,39 @@
+name: Publish Radium
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build the tagged wheel and installer
+        run: |
+          python -m pip install uv
+          python packaging/build_release.py "$GITHUB_REPOSITORY"
+          test -f "dist/radium_compiler-${GITHUB_REF_NAME#v}-py3-none-any.whl"
+          sh -n dist/install.sh
+      - name: Test the installed wheel outside the checkout
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          test "$(radium --version)" = "Radium $GITHUB_REF_NAME"
+          python -m unittest discover -s "$GITHUB_WORKSPACE/tests"
+      - name: Publish both assets together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/install.sh dist/*.whl \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "Radium $GITHUB_REF_NAME" --notes-from-tag

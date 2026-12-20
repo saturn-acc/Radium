@@ -199,6 +199,17 @@ def find_checkpoint(folder, *, chat):
                 configs[0] if configs and not chat else None)
 
 
+def compiler_version():
+    # Editable installs can point at a newer checkout than their package metadata.
+    if (PROJECT / "packaging" / "build_release.py").is_file():
+        from configparser import ConfigParser
+        config = ConfigParser()
+        config.read(PROJECT / "setup.cfg")
+        return config["metadata"]["version"]
+    from importlib.metadata import version
+    return version("radium-compiler")
+
+
 def main():
     arguments = sys.argv[1:]
     if arguments == ["--list"]:
@@ -206,6 +217,7 @@ def main():
         return 0
 
     parser = argparse.ArgumentParser(description=__doc__, epilog="Example: radium llama3.2-1b --backend atomic --chat")
+    parser.add_argument("--version", action="version", version=f"Radium v{compiler_version()}")
     parser.add_argument("spec", metavar="MODEL",
                         help="Cached Hugging Face ID or name (radium --list), recipe folder or spec file")
     parser.add_argument("tokens", nargs="*", type=int)
