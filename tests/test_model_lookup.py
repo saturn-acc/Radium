@@ -75,6 +75,30 @@ class ModelLookupTests(unittest.TestCase):
             self.assertIn("Enter a prompt", result.stdout)
             self.assertEqual(result.stdout.splitlines()[-1], "python3 tiny-engine.py")
 
+    def test_engine_uses_installed_runtime_when_python_lacks_torch(self):
+        tools = self.root / "my tools"
+        binary = tools / "radium-compiler" / "bin"
+        binary.mkdir(parents=True)
+        # Model a separate uv tool install using the interpreter running the suite.
+        (binary / "python3").write_text(
+            "#!/bin/sh\nexec " + shlex.quote(sys.executable) + ' "$@"\n'
+        )
+        (binary / "python3").chmod(0o755)
+        with patch.object(sys, "argv", ["radium", str(self.recipe)]):
+            radium.main()
+        env = dict(os.environ, UV_TOOL_DIR=str(tools))
+        # -S starts with no site packages. The engine must retry with the
+        # installed interpreter, preserving the filename and generation flags.
+        engine = self.work / "a saved engine.py"
+        (self.work / "model.py").rename(engine)
+        command = [sys.executable, "-I", "-S", str(engine), "1", "2", "--max-new-tokens", "3"]
+        result = subprocess.run(command, env=env, capture_output=True, text=True, check=True, timeout=30)
+        self.assertEqual(len(json.loads(result.stdout)), 3)
+        env["UV_TOOL_DIR"] = str(self.root / "absent")
+        failed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("Missing torch", failed.stderr)
+
     def test_named_sharded_weights(self):
         self.folder.joinpath("model.safetensors.index.json").touch()
         for chat in (False, True):

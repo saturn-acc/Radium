@@ -7,10 +7,25 @@ install_radium() (
     tag='@TAG@'
     wheel='@WHEEL@'
     digest='@SHA256@'
-    case "$(uname -s)/$(uname -m)" in
+    platform="$(uname -s)/$(uname -m)"
+    case "$platform" in
         Darwin/arm64|Linux/x86_64|Linux/aarch64) ;;
         *) echo "This installer supports Apple silicon macOS and x86-64 or ARM64 Linux." >&2; exit 1 ;;
     esac
+    # The wheel declares the shared runtime. CUDA kernels need a matching
+    # PyTorch build and should never be installed on Apple or CPU-only hosts.
+    set --
+    if [ "${RADIUM_SGL:-0}" = 1 ]; then
+        if [ "$platform" != Linux/x86_64 ]; then
+            echo "The SGL kernel bundle requires x86-64 Linux with NVIDIA CUDA." >&2
+            exit 1
+        fi
+        set -- --with torch==2.9.1 --with sgl-kernel==0.3.21
+    fi
+    # Apple's placeholder python3 can open an Xcode installation dialog.
+    if [ "$platform" = Darwin/arm64 ] && [ "$(command -v python3 || true)" = /usr/bin/python3 ]; then
+        set -- "$@" --managed-python
+    fi
     temp=$(mktemp -d)
     trap 'rm -rf "$temp"' EXIT
     url="https://github.com/$repo/releases/download/$tag/$wheel"
@@ -39,12 +54,34 @@ install_radium() (
     trap 'rm -f "$staged"; rm -rf "$temp"' EXIT
     cp "$temp/$wheel" "$staged"
     mv -f "$staged" "$assets/$wheel"
-    "$uv" tool install --python 3.12 --reinstall-package radium-compiler "$assets/$wheel"
+    echo "Installing Radium with PyTorch, NumPy, safetensors, tokenizers and Hugging Face Hub..."
+    "$uv" tool install --python 3.12 --reinstall-package radium-compiler "$@" "$assets/$wheel"
+    runtime=$("$uv" tool dir)/radium-compiler/bin
     bin_dir=$("$uv" tool dir --bin)
+    # Test the installed packages in isolation from the current directory and PYTHONPATH.
+    "$runtime/python" -I - "${RADIUM_SGL:-0}" <<'PY'
+import sys
+import huggingface_hub
+import numpy
+import torch
+from safetensors.torch import load, save
+from tokenizers import Tokenizer
+
+values = torch.from_numpy(numpy.arange(4))
+if load(save({"values": values}))["values"].sum().item() != 6:
+    raise SystemExit("Radium's PyTorch and safetensors check failed.")
+if sys.argv[1] == "1":
+    import sgl_kernel
+print(f"Verified PyTorch {torch.__version__}, NumPy, safetensors, tokenizers and Hugging Face Hub.")
+PY
     installed=$("$bin_dir/radium" --version)
     if [ "$installed" != "Radium $tag" ]; then
         echo "Expected Radium $tag at $bin_dir/radium, got $installed." >&2
         exit 1
+    fi
+    # Expose the bundled downloader without taking over an existing hf command.
+    if ! command -v hf >/dev/null 2>&1 && [ ! -e "$bin_dir/hf" ] && [ ! -L "$bin_dir/hf" ]; then
+        ln -s "$runtime/hf" "$bin_dir/hf"
     fi
     case ":$PATH:" in
         *":$bin_dir:"*) ;;
@@ -52,6 +89,7 @@ install_radium() (
            echo "Open a new terminal, or use $bin_dir/radium in this one." ;;
     esac
     echo "Radium $tag is ready."
+    echo "Python with Radium's libraries: $runtime/python3"
     active=$(command -v radium || true)
     if [ -n "$active" ] && [ ! "$active" -ef "$bin_dir/radium" ]; then
         echo "Your shell still selects $active. Use $bin_dir/radium or activate the new environment." >&2

@@ -25,12 +25,18 @@ without the Radium repository.
 
 ### 1. Install Radium
 
-On Apple silicon macOS or Linux, install the release and activate its Python
-environment. These commands assume Bash or Zsh and the default uv tool directory.
+On Apple silicon macOS or Linux, the installer sets up Python 3.12, PyTorch,
+NumPy, safetensors, tokenizers and Hugging Face Hub in Radium's own environment.
+You don't need to install these packages with pip. Model weights are separate.
 
 ```sh
 curl -fsSL https://github.com/saturn-acc/Radium/releases/latest/download/install.sh | sh
-source "$HOME/.local/share/uv/tools/radium-compiler/bin/activate"
+```
+
+Open a new terminal if the installer added a directory to your PATH. Check
+the installed version with
+
+```sh
 radium --version
 ```
 
@@ -38,9 +44,20 @@ To upgrade an existing curl installation, rerun the same commands. The installer
 checks the wheel checksum and the installed version. Your Hugging Face cache
 stays in place.
 
-Repeat the `source` line in each new terminal so `radium`, `hf` and `python3`
-use the same environment. If you configured a custom uv tool directory,
-use `source "$(uv tool dir)/radium-compiler/bin/activate"`.
+Starting with v0.3.1, the installer tests the libraries and exposes `hf` if
+you don't already have it. Newly compiled engines can use the installed
+environment automatically when your `python3` is missing libraries.
+
+For v0.3.0, older engines, or a Mac where `python3` opens the Xcode installer,
+activate Radium's Python in each new Bash or Zsh session. This also lets you
+use its libraries from your own Python scripts.
+
+```sh
+source "$HOME/.local/share/uv/tools/radium-compiler/bin/activate"
+```
+
+With a custom uv tool directory, use
+`source "$(uv tool dir)/radium-compiler/bin/activate"`.
 
 <details>
 <summary>Install from source or use an existing checkout</summary>
@@ -203,8 +220,14 @@ and a top-k of 32. See the [upstream sources](third_party/atomic-engine).
 The `sgl` backend calls the standalone SGLang kernels for FP16 attention,
 normalization, rotary embeddings, gated activations and routing. Attention
 head widths must be divisible by eight and at most 256. On a compatible
-Linux CUDA setup, install the kernel package that matches your PyTorch
-build. For example, with PyTorch 2.9.1 and `uv` on your PATH, run this
+Linux x86-64 CUDA setup, opt into the SGL bundle with the v0.3.1 or later
+installer. Include the same option when upgrading.
+
+```sh
+curl -fsSL https://github.com/saturn-acc/Radium/releases/latest/download/install.sh | RADIUM_SGL=1 sh
+```
+
+For a source install with PyTorch 2.9.1 and `uv` on your PATH, run this
 in your activated environment.
 
 ```sh
