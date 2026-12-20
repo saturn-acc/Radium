@@ -55,6 +55,9 @@ def load_tokenizer(checkpoint, tokenizer_path, vocab_size):
         raise ValueError("Install tokenizers to use tokenizer.json") from error
     try:
         tokenizer = Tokenizer.from_file(str(tokenizer_path))
+        # Tokenizers 1.x separates the editable specification from the runtime.
+        if hasattr(tokenizer, "compile"):
+            tokenizer = tokenizer.compile()
     except Exception as error:
         raise ValueError(f"Cannot load tokenizer {tokenizer_path}: {error}") from error
     if any(not 0 <= token < vocab_size for token in tokenizer.get_vocab().values()):

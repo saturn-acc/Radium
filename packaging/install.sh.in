@@ -61,15 +61,24 @@ install_radium() (
     # Test the installed packages in isolation from the current directory and PYTHONPATH.
     "$runtime/python" -I - "${RADIUM_SGL:-0}" <<'PY'
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import huggingface_hub
 import numpy
 import torch
 from safetensors.torch import load, save
-from tokenizers import Tokenizer
+from tokenizers import Tokenizer, models
+from model_export import load_tokenizer
 
 values = torch.from_numpy(numpy.arange(4))
 if load(save({"values": values}))["values"].sum().item() != 6:
     raise SystemExit("Radium's PyTorch and safetensors check failed.")
+with TemporaryDirectory() as folder:
+    path = Path(folder) / "tokenizer.json"
+    path.write_text(Tokenizer(models.WordLevel({"hello": 0})).to_str())
+    tokenizer = load_tokenizer(None, path, 1)
+    if tokenizer.decode(tokenizer.encode("hello").ids) != "hello":
+        raise SystemExit("Radium's tokenizer check failed.")
 if sys.argv[1] == "1":
     import sgl_kernel
 print(f"Verified PyTorch {torch.__version__}, NumPy, safetensors, tokenizers and Hugging Face Hub.")

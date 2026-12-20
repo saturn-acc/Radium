@@ -2,6 +2,7 @@ import io
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import runpy
 import sys
 import tempfile
@@ -99,6 +100,22 @@ class CacheTests(unittest.TestCase):
             engine = runpy.run_path(f"{owner}--TestModel-engine.py")
             checkpoint = model_cache.find_cached_model(f"{owner}/TestModel")
             self.assertEqual(Path(engine["DEFAULT_CHECKPOINT"]).resolve(), checkpoint)
+
+    def test_exported_tokenizer_supports_both_runtime_apis(self):
+        folder = self.cache()
+        self.cli("owner/TestModel", "--backend", "torch")
+        engine = runpy.run_path("owner--TestModel-engine.py")
+        load = engine["load_tokenizer"]
+        runtime = load(folder, None, 16)
+        self.assertEqual(runtime.encode("hello").ids, [0])
+        self.assertEqual(runtime.decode([0]), "hello")
+        # Exercise both interfaces even if the host has only one version.
+        for spec in (runtime, SimpleNamespace(compile=lambda: runtime)):
+            with self.subTest(api=type(spec).__name__), patch("tokenizers.Tokenizer") as factory:
+                factory.from_file.return_value = spec
+                self.assertIs(load(folder, None, 16), runtime)
+                with self.assertRaisesRegex(ValueError, "Tokenizer IDs exceed"):
+                    load(folder, None, 0)
 
     def test_full_weights_id_names_recipe_export(self):
         self.cache()
