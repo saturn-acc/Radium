@@ -39,15 +39,27 @@ install_radium() (
     trap 'rm -f "$staged"; rm -rf "$temp"' EXIT
     cp "$temp/$wheel" "$staged"
     mv -f "$staged" "$assets/$wheel"
-    "$uv" tool install --python 3.12 "$assets/$wheel"
+    "$uv" tool install --python 3.12 --reinstall-package radium-compiler "$assets/$wheel"
     bin_dir=$("$uv" tool dir --bin)
-    "$bin_dir/radium" --help >/dev/null
+    "$bin_dir/radium" --list >/dev/null
     case ":$PATH:" in
         *":$bin_dir:"*) ;;
         *) "$uv" tool update-shell
            echo "Open a new terminal, or use $bin_dir/radium in this one." ;;
     esac
-    echo "Radium is ready. Try: radium architecture.txt --weights model.safetensors"
+    backend=torch
+    if [ "$(uname -s)" = Darwin ]; then backend=atomic; fi
+    echo "Radium $tag is ready."
+    echo "List cached models with radium --list"
+    echo "Download Llama 3.2 once if needed"
+    if command -v hf >/dev/null 2>&1; then
+        echo "  hf download unsloth/Llama-3.2-1B-Instruct config.json tokenizer.json model.safetensors"
+    else
+        printf '  "%s/radium-compiler/bin/hf" download unsloth/Llama-3.2-1B-Instruct config.json tokenizer.json model.safetensors\n' "$("$uv" tool dir)"
+    fi
+    echo "Compile the engine"
+    echo "  radium unsloth/Llama-3.2-1B-Instruct --backend $backend"
+    echo "Add --chat to start chatting after compilation."
 )
 
 # Keep the entry point last so a partial curl download cannot start the install.
