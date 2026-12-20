@@ -11,6 +11,7 @@ from torch import nn
 
 from checkpoint import load_checkpoint
 from layers.attention import Attention
+from layers.delta import CausalConv1d, GatedDeltaNet
 from layers.feed_forward import DenseFeedForward, GatedFeedForward
 from layers.moe import MixtureOfExperts
 from layers.atomic import require_atomic
@@ -32,22 +33,30 @@ class ModelGraph(nn.Sequential):
         super().__init__(*layers)
         self.steps = tuple(steps)
 
-    def forward(self, token_ids):
+    def forward(self, token_ids, position_ids=None):
         hidden = token_ids
         saved = []
+
+        def apply(index, update=True):
+            layer = self[index]
+            fn = layer.residual_update if update else layer
+            if isinstance(layer, Attention) and layer.rotary_axes:
+                return fn(hidden, position_ids=position_ids)
+            return fn(hidden)
+
         for action, group in self.steps:
             if action == "save":
                 saved.append(hidden)
             elif action == "add":
                 hidden = saved.pop() + hidden
             elif action == "update":
-                hidden = self[group[0]].residual_update(hidden)
+                hidden = apply(group[0])
             elif action == "layer":
-                hidden = self[group[0]](hidden)
+                hidden = apply(group[0], update=False)
             else:
                 first, second = group
-                first_update = self[first].residual_update(hidden)
-                second_update = self[second].residual_update(hidden)
+                first_update = apply(first)
+                second_update = apply(second)
                 hidden = hidden + (first_update + second_update)
         return hidden
 
@@ -80,6 +89,10 @@ def layer_constructors(config: ModelConfig, backend: str):
             if backend == "atomic" and head_width > 256:
                 raise ValueError("Atomic attention supports head dimensions up to 256")
             yield Attention, (width,), dict(settings, backend=backend)
+        elif kind == "causal_conv1d":
+            yield CausalConv1d, (width,), settings
+        elif kind == "gated_deltanet":
+            yield GatedDeltaNet, (width,), settings
         elif kind == "moe":
             if backend == "atomic" and (settings["experts"] > 512 or settings["top_k"] > 32):
                 raise ValueError("Atomic routing supports at most 512 experts and top_k up to 32")

@@ -262,7 +262,14 @@ def graph_rows(config, source):
                     if settings.get("gated") or settings.get("sliding_window"):
                         window = settings.get("sliding_window")
                         note = f"window {window}" if window else "full"
-                        note += " · RoPE" if settings.get("rotary_frequencies") else " · NoPE"
+                        if settings.get("rotary_axes"):
+                            note += " · M-RoPE"
+                        else:
+                            note += " · RoPE" if settings.get("rotary_frequencies") else " · NoPE"
+                elif name == "gated_deltanet":
+                    note = f"{settings['key_heads']} K · {settings['value_heads']} V · conv {settings['kernel_size']}"
+                elif name == "causal_conv1d":
+                    note = f"kernel {settings['kernel_size']}"
                 elif name == "moe":
                     note = f"top {settings['top_k']} of {settings['experts']}"
                 elif name in ("embedding", "lm_head"):
@@ -273,7 +280,7 @@ def graph_rows(config, source):
                         note = f"softcap {settings['softcap']:g}"
                 elif "inner_width" in settings:
                     note = f"{settings['inner_width']:,} hidden"
-                skip = action == "layer" and name in {"attention", "moe", "mlp", "swiglu", "geglu", "geglu_tanh"}
+                skip = action == "layer" and name in {"attention", "gated_deltanet", "moe", "mlp", "swiglu", "geglu", "geglu_tanh"}
                 label = name
                 if name == "attention" and settings.get("gated"):
                     label = name = "gated_attention"

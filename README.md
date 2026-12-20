@@ -14,27 +14,53 @@ radium unsloth/Llama-3.2-1B-Instruct --backend atomic
 Compiled config.json → unsloth--Llama-3.2-1B-Instruct-engine.py (atomic)
 ```
 
-The generated file runs without the Radium repository. It uses PyTorch and
-loads the original weights and tokenizer when you start it. Keep the model
-files in place.
+**Compile** with `radium MODEL --backend BACKEND`. **Compile and run** by
+adding `--chat`. **Run again** with `python3` and the generated filename.
+
+The engine uses PyTorch and loads the original weights and tokenizer at
+startup. Keep the model files in place. You can run the saved engine
+without the Radium repository.
 
 ## Quickstart with Llama 3.2 1B
 
 ### 1. Install Radium
 
-Use the `atomic-chat` branch for the model-folder compiler. On an Apple
-silicon Mac or a Linux machine, run these commands in a terminal.
+On Apple silicon macOS or Linux, install the release and activate its Python
+environment. These commands assume Bash or Zsh and the default uv tool directory.
+
+```sh
+curl -fsSL https://github.com/saturn-acc/Radium/releases/latest/download/install.sh | sh
+source "$HOME/.local/share/uv/tools/radium-compiler/bin/activate"
+radium --help
+```
+
+Repeat the `source` line in each new terminal so `radium`, `hf` and `python3`
+use the same environment. If you configured a custom uv tool directory,
+use `source "$(uv tool dir)/radium-compiler/bin/activate"`.
+
+<details>
+<summary>Install from source or use an existing checkout</summary>
+
+Choose this option for the repository examples and tests. The `atomic-chat`
+branch includes the model-folder compiler. If you already have a checkout
+with that compiler, start with `sh setup` in the repository root.
 
 ```sh
 git clone --branch atomic-chat https://github.com/saturn-acc/Radium.git
 cd Radium
-./setup
+sh setup
 source .venv/bin/activate
+radium --help
 ```
 
-Setup installs the compiler and its dependencies in `.venv`. In a new terminal,
-run `source .venv/bin/activate` from the checkout to use the same Python,
-`radium`, and `hf` commands.
+For later sessions, run `source .venv/bin/activate` from the repository root.
+
+</details>
+
+If help lists only `torch` and `sgl`, run `type -a radium` to locate older
+installations. Activate the environment for your chosen install and check
+`radium --help` again. The model-folder compiler lists `torch`, `sgl`,
+`atomic` and `mps`.
 
 ### 2. Download the model once
 
@@ -49,13 +75,13 @@ radium --list
 
 ### 3. Compile the engine
 
-On an Apple silicon Mac, select the Atomic Metal backend.
+Choose one backend. For the Apple GPU, use Atomic.
 
 ```sh
 radium unsloth/Llama-3.2-1B-Instruct --backend atomic
 ```
 
-For CPU inference on macOS or Linux, use this command instead.
+For CPU inference on macOS or Linux, use Torch.
 
 ```sh
 radium unsloth/Llama-3.2-1B-Instruct --backend torch
@@ -113,22 +139,38 @@ when a cached model has the same name.
 
 ## Common commands
 
+These commands use the full Llama ID from the quickstart. Run the saved
+file with the filename Radium prints when it finishes compiling.
+
 | Task | Command |
 |---|---|
-| List locally cached Hugging Face IDs | `radium --list` |
-| Compile using a unique short name | `radium llama3.2-1b --backend atomic` |
-| Run that short-name export | `python3 llama3.2-1b-engine.py` |
-| Keep the checkpoint’s original precision on CPU | `radium llama3.2-1b --backend torch --native-weights --chat` |
-| Sample with a longer reply limit | `python3 llama3.2-1b-engine.py --top-p 0.9 --max-new-tokens 64` |
-| Show all compiler options | `radium --help` |
+| List cached models | `radium --list` |
+| Compile for Apple Metal | `radium unsloth/Llama-3.2-1B-Instruct --backend atomic` |
+| Compile and chat on Apple MPS | `radium unsloth/Llama-3.2-1B-Instruct --backend mps --chat` |
+| Compile and chat on CPU at checkpoint precision | `radium unsloth/Llama-3.2-1B-Instruct --backend torch --native-weights --chat` |
+| Restart that CPU engine at checkpoint precision | `python3 unsloth--Llama-3.2-1B-Instruct-engine.py --native-weights` |
+| Sample a longer reply from the saved engine | `python3 unsloth--Llama-3.2-1B-Instruct-engine.py --top-p 0.9 --max-new-tokens 64` |
+| Show compiler options | `radium --help` |
+| Show engine options after compilation | `python3 unsloth--Llama-3.2-1B-Instruct-engine.py --help` |
+
+The generated file keeps the backend. Repeat runtime flags such as
+`--native-weights`, `--top-p` and `--max-new-tokens` when restarting.
+Radium prints the restart command after compilation or when you exit chat.
+
+### Short names
+
+A unique short name produces a shorter filename. This pair uses the same
+cached checkpoint as the quickstart.
+
+```sh
+radium llama3.2-1b --backend atomic
+python3 llama3.2-1b-engine.py
+```
 
 Short names are case insensitive. Use the full ID if the name is ambiguous.
 Lookup is offline and uses `~/.cache/huggingface/hub` by default. Radium
 respects `HF_HOME` and `HF_HUB_CACHE` and selects the revision in `refs/main`
 or the only available snapshot. Pass a snapshot directory to pin a revision.
-
-Runtime flags such as `--native-weights` and `--max-new-tokens` belong on the
-saved engine command too. Radium prints the full command for you.
 
 ## Backends
 
@@ -157,12 +199,15 @@ and a top-k of 32. See the [upstream sources](third_party/atomic-engine).
 
 The `sgl` backend calls the standalone SGLang kernels for FP16 attention,
 normalization, rotary embeddings, gated activations and routing. Attention
-head widths must be divisible by eight and at most 256. For the PyTorch 2.9.1
-CUDA setup, install the matching kernel package in the active environment.
+head widths must be divisible by eight and at most 256. On a compatible
+Linux CUDA setup, install the kernel package that matches your PyTorch
+build. For example, with PyTorch 2.9.1 and `uv` on your PATH, run this
+in your activated environment.
 
 ```sh
-python3 -m pip install sgl-kernel==0.3.21
+uv pip install --python "$(command -v python3)" sgl-kernel==0.3.21
 radium unsloth/Llama-3.2-1B-Instruct --backend sgl
+python3 unsloth--Llama-3.2-1B-Instruct-engine.py
 ```
 
 See [the SGLang adapters](layers/sglang.py) and [kernel loader](layers/kernels/sglang.py)
@@ -222,13 +267,12 @@ rmsnorm
 lm_head
 ```
 
-For a small download-free smoke test, compile the included
-[`architecture.txt`](architecture.txt). This is a separate MoE demo with
-random weights.
+For a quick test without downloading weights, run the included
+[small graph](demo.rad) from the source checkout. With explicit token IDs,
+`--chat` runs one inference pass with random weights and prints the result.
 
 ```sh
-radium architecture.txt
-python3 model.py 1 2 3 --max-new-tokens 4
+radium demo.rad --backend torch --chat 1 2 3 --max-new-tokens 4
 ```
 
 <details>
@@ -246,18 +290,23 @@ and `lm_head` when omitted. Each occurrence of a block creates a separate layer.
 - `mlp`, `swiglu`, `geglu`, `geglu_tanh` and `moe` select feed-forward blocks.
   Use `moe:8:2` to route to two of eight experts.
 
-Use a matching recipe and weight map for custom checkpoints.
+To use a custom recipe, put `architecture.txt`, `config.json`, the weights
+and an optional `weight-map.json` together in a folder. Include
+`tokenizer.json` for interactive text. Compile the folder by name.
 
 ```sh
-radium ./my-model/architecture.txt --weights ./my-model --weight-map ./my-model/weight-map.json
+radium ./my-model --backend torch
+python3 my-model-engine.py
 ```
 
-`--weights` accepts a checkpoint folder, a safetensors file or index, or a
-cached name or ID. Radium reads `config.json` beside the weights. The optional
-`weight-map.json` beside the recipe maps every generated state-dict key to
-its source tensor name. A list of names concatenates tensors along dimension
-zero in the specified order, as for packed Q/K/V projections. Omit the map
-if the keys already match. Use `--checkpoint` for a matching PyTorch state dict.
+Radium finds the recipe and weight map automatically. The map must cover
+every generated state-dict key. Each value is a source tensor name or a list
+of names to concatenate along dimension zero, as for packed Q/K/V projections.
+Omit the map if the keys already match.
+
+For a separate recipe file, `--weights` accepts a checkpoint folder, a
+safetensors file or index, or a cached model ID. Use `--weight-map PATH` for
+a separate mapping file and `--checkpoint PATH` for a matching PyTorch state dict.
 
 Use `--model-config PATH` to supply dimensions separately. This reads
 `vocab_size`, `hidden_size`, `num_attention_heads` and other layer settings
@@ -265,6 +314,64 @@ from the checkpoint or its nested `text_config`. A manual recipe determines
 the layer order and number of repetitions. RoPE supports `default`, `linear`
 and `llama3` scaling. Supply explicit rotary settings for models that need
 them. Missing settings can leave rotary embeddings disabled.
+
+</details>
+
+<details>
+<summary>Qwen3.5 text decoding and reusable sequence blocks</summary>
+
+This section requires a source checkout containing `layers/delta.py`.
+The v0.2.0 release predates Qwen3.5 support. From the updated repository
+root, activate the checkout and compile the cached
+[Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) text decoder.
+
+```sh
+source .venv/bin/activate
+radium Qwen/Qwen3.5-9B --backend atomic
+```
+
+This creates `Qwen--Qwen3.5-9B-engine.py` without loading the tensors.
+Atomic and MPS use float32, so the 9B decoder needs about 36 GB for
+parameters alone, plus working memory. To run on CPU at checkpoint
+precision, compile for Torch and start the new engine.
+
+```sh
+radium Qwen/Qwen3.5-9B --backend torch
+python3 Qwen--Qwen3.5-9B-engine.py --native-weights
+```
+
+Radium follows `text_config.layer_types` and reads the matching language weights.
+It skips the vision encoder and multi-token prediction head. DeltaNet runs
+a PyTorch recurrence on the selected device and rebuilds its state for each
+prompt prefix. Long generations can be slow.
+
+These building blocks also work in custom recipes.
+
+```text
+model vocab=256 width=32 heads=2
+embedding
+save input
+centered_rmsnorm
+gated_deltanet key_heads=2 value_heads=4 key_dim=4 value_dim=8 kernel_size=4
+add input
+save input
+centered_rmsnorm
+gated_attention packed_gate=true qk_norm=true centered_qk_norm=true rope_parameters={"rope_theta":10000,"partial_rotary_factor":0.5,"mrope_section":[2,1,1],"mrope_interleaved":true}
+add input
+lm_head
+```
+
+- `causal_conv1d kernel_size=4` applies a depthwise convolution with left padding.
+  DeltaNet already includes this operation on its projected Q/K/V channels.
+- `gated_deltanet` uses one recurrent memory per value head. The number of
+  value heads must be a multiple of the number of key heads.
+- `packed_gate=true` reads a gate beside each query head. With `qk_norm=true`,
+  `centered_qk_norm=true` learns separate query and key scales.
+- Multimodal RoPE divides rotary pairs among time, height and width. The three
+  `mrope_section` counts must sum to the number of pairs. Text uses the same
+  position on all axes. Python callers can supply distinct coordinates through
+  `model(token_ids, position_ids=positions)` with shape `[3, batch, sequence]`.
+  This does not add image or video input to the CLI.
 
 </details>
 
@@ -289,8 +396,8 @@ gated_attention kv_heads=2 sliding_window=8 qk_norm=true query_scale=3.87 rope_t
 | `scaleless_rmsnorm` | Normalize without a learned weight. |
 | `lm_head output_multiplier=S softcap=T` | Return `T * tanh(S * logits / T)`. |
 
-The [four-layer example](examples/muse-text.txt) runs three local layers
-and one global layer with random weights. The input crosses the eight-token
+The [four-layer example](examples/muse-text.txt) in the source checkout runs
+three local layers and one global layer with random weights. The input crosses the eight-token
 window so the mask affects the result.
 
 ```sh
@@ -307,7 +414,7 @@ The vision tower is omitted.
 <summary>JSON models and .rad files</summary>
 
 Radium also accepts a JSON graph as the first argument. Save this example as
-`model.json` and run `radium model.json --chat --text "Hello"`.
+`model.json` and run `radium model.json --backend torch --chat --text "Hello"`.
 
 ```json
 {
@@ -324,13 +431,13 @@ Radium also accepts a JSON graph as the first argument. Save this example as
 }
 ```
 
-The [byte-tokenizer demo](text-demo.rad) uses UTF-8 bytes. The
-[explicit graph](demo.rad) accepts token IDs. Both use seeded random
-weights. These one-shot commands run the graph directly.
+The [byte-tokenizer demo](text-demo.rad) in the source checkout accepts
+UTF-8 text. These one-shot commands use seeded random weights and run
+directly without saving an engine.
 
 ```sh
-radium text-demo.rad --chat --text "Hello" --max-new-tokens 8
-radium demo.rad --chat 1 2 3
+radium text-demo.rad --backend torch --chat --text "Hello" --max-new-tokens 8
+radium demo.rad --backend torch --chat 1 2 3
 ```
 
 </details>
@@ -338,7 +445,7 @@ radium demo.rad --chat 1 2 3
 ## Current scope
 
 - Automatic recipes cover supported dense Llama and Qwen2-family decoders,
-  including Qwen2.5, plus experimental Muse Glimmer text support.
+  including Qwen2.5, plus experimental dense Qwen3.5 and Muse Glimmer text decoders.
 - Use floating-point safetensors for folder builds. GGUF, quantized weights,
   image input and video input are unsupported.
 - Compilation writes Python code. Weight contents and device availability
@@ -348,10 +455,11 @@ radium demo.rad --chat 1 2 3
 
 ## Tests
 
-Run the unit tests from the repository root. Hardware-specific tests skip
-when the required device is unavailable.
+Run the tests from the source checkout after setup. Hardware-specific
+tests skip when the required device is unavailable.
 
 ```sh
+source .venv/bin/activate
 python3 -m unittest discover -s tests
 ```
 
@@ -364,5 +472,11 @@ differ from the plain-text interactive prompt.
 python3 tests/check_models.py unsloth/Llama-3.2-1B-Instruct --backend torch
 ```
 
-Use `--backend atomic` for the Apple GPU check. With a compatible Transformers
-installation, add `--reference` to compare generated tokens.
+On Apple silicon, run the same check on the GPU with Atomic.
+
+```sh
+python3 tests/check_models.py unsloth/Llama-3.2-1B-Instruct --backend atomic
+```
+
+With a compatible Transformers installation, add `--reference` to compare
+the generated tokens with the reference model.

@@ -16,7 +16,8 @@ def resolve_rope(parameters, head_dim):
     if not isinstance(parameters, dict):
         raise ValueError("rope_parameters must be an object or null")
     mode = parameters.get("rope_type", parameters.get("type", "default"))
-    allowed = {"type", "rope_type", "rope_theta", "partial_rotary_factor", "interleaved"}
+    allowed = {"type", "rope_type", "rope_theta", "partial_rotary_factor", "interleaved",
+               "mrope_section", "mrope_interleaved"}
     if mode in ("linear", "llama3"):
         allowed.add("factor")
     elif mode != "default":
@@ -55,7 +56,28 @@ def resolve_rope(parameters, head_dim):
         for i, freq in enumerate(frequencies):
             blend = min(1.0, max(0.0, (context * freq / math.tau - low) / (high - low)))
             frequencies[i] = freq * (blend + (1 - blend) / factor)
-    return {"rotary_frequencies": tuple(frequencies), "rotary_interleaved": interleaved}
+    settings = {"rotary_frequencies": tuple(frequencies), "rotary_interleaved": interleaved}
+    if "mrope_section" in parameters or "mrope_interleaved" in parameters:
+        sections = parameters.get("mrope_section")
+        weave = parameters.get("mrope_interleaved", False)
+        if (not isinstance(sections, (list, tuple)) or len(sections) != 3
+                or any(type(n) is not int or n < 0 for n in sections)
+                or sum(sections) != len(frequencies) or type(weave) is not bool):
+            raise ValueError("Expected three mrope_section counts covering all rotary pairs and a boolean mrope_interleaved")
+        # Compile the T/H/W selection once. This is independent of the layout
+        # of the real and imaginary components within a rotary pair.
+        if weave:
+            axes = [0] * len(frequencies)
+            for axis in (1, 2):
+                indices = range(axis, 3 * sections[axis], 3)
+                if indices and indices[-1] >= len(axes):
+                    raise ValueError("Interleaved mrope_section exceeds the rotary width")
+                for i in indices:
+                    axes[i] = axis
+        else:
+            axes = [axis for axis, count in enumerate(sections) for _ in range(count)]
+        settings["rotary_axes"] = tuple(axes)
+    return settings
 
 
 @dataclass
@@ -70,7 +92,7 @@ class ModelConfig:
     def execution_steps(self):
         """Resolve explicit residual scopes and legacy parallel pairs in recipe order."""
         feed_forward = {"mlp", "swiglu", "geglu", "geglu_tanh"}
-        residual_blocks = feed_forward | {"attention", "moe"}
+        residual_blocks = feed_forward | {"attention", "moe", "gated_deltanet"}
         depth = 0
         index = 0
         while index < len(self.layers):
@@ -127,7 +149,17 @@ class ModelConfig:
             "lm_head": {"bias": False, "output_multiplier": 1.0, "softcap": None},
             "attention": {"heads": heads, "kv_heads": None, "head_dim": None, "bias": False,
                           "sliding_window": None, "gated": False, "qk_norm": False,
-                          "qk_norm_eps": metadata.get("rms_norm_eps", 1e-5), "query_scale": 1.0},
+                          "qk_norm_eps": metadata.get("rms_norm_eps", 1e-5), "query_scale": 1.0,
+                          "packed_gate": False, "centered_qk_norm": False},
+            "causal_conv1d": {"kernel_size": 4, "bias": False},
+            "gated_deltanet": {
+                "key_heads": metadata.get("linear_num_key_heads", heads),
+                "value_heads": metadata.get("linear_num_value_heads", heads),
+                "key_dim": metadata.get("linear_key_head_dim", width // heads),
+                "value_dim": metadata.get("linear_value_head_dim", width // heads),
+                "kernel_size": metadata.get("linear_conv_kernel_dim", 4),
+                "eps": metadata.get("rms_norm_eps", 1e-6),
+            },
             "rmsnorm": {"eps": metadata.get("rms_norm_eps")},
             "centered_rmsnorm": {"eps": metadata.get("rms_norm_eps", 1e-5)},
             "scaleless_rmsnorm": {"eps": metadata.get("rms_norm_eps", 1e-5)},
@@ -204,7 +236,7 @@ class ModelConfig:
                     if kind == "rmsnorm" and value is None:
                         continue
                     valid = type(value) in (int, float) and 0 < value < math.inf
-                elif name.endswith("bias") or name in ("gated", "qk_norm"):
+                elif name.endswith("bias") or name in ("gated", "qk_norm", "packed_gate", "centered_qk_norm"):
                     valid = type(value) is bool
                 elif name == "activation":
                     valid = value in ("silu", "gelu", "gelu_new", "relu")
@@ -215,7 +247,13 @@ class ModelConfig:
             if kind == "attention" and settings["heads"] % settings["kv_heads"]:
                 raise ValueError("Query heads must be divisible by key/value heads")
             if kind == "attention":
+                if settings["packed_gate"] and not settings["gated"]:
+                    raise ValueError("packed_gate requires gated attention")
+                if settings["centered_qk_norm"] and not settings["qk_norm"]:
+                    raise ValueError("centered_qk_norm requires qk_norm")
                 settings.update(resolve_rope(rope_parameters, settings["head_dim"]))
+            if kind == "gated_deltanet" and settings["value_heads"] % settings["key_heads"]:
+                raise ValueError("DeltaNet value_heads must be divisible by key_heads")
             if kind == "moe" and settings["top_k"] > settings["experts"]:
                 raise ValueError("MoE requires 1 <= top_k <= experts")
             layers.append((kind, settings))
@@ -304,7 +342,7 @@ class ModelConfig:
                 layers.append({"type": match[1], "inner_width": int(match[2])})
             else:
                 names = ("embedding", "rmsnorm", "centered_rmsnorm", "scaleless_rmsnorm",
-                         "layernorm", "attention", "gated_attention", "moe", "mlp",
+                         "layernorm", "attention", "gated_attention", "gated_deltanet", "causal_conv1d", "moe", "mlp",
                          "swiglu", "geglu", "geglu_tanh", "lm_head")
                 if recipe and op not in names:
                     if op == "tokenizer":

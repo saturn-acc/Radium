@@ -13,6 +13,7 @@ from checkpoint import check_checkpoint_keys, load_checkpoint, read_checkpoint_t
 from layers import atomic, sglang
 from layers.attention import Attention, windowed_attention
 from layers.normalization import VariantRMSNorm
+from layers.delta import CausalConv1d, GatedDeltaNet, gated_delta_rule
 from layers.rotary import apply_rotary
 from layers.kernels.sglang import KERNEL_FAMILIES, load_kernel_family, load_sgl_kernels
 from layers.sampling import sample_token
@@ -261,6 +262,11 @@ def write_model(path, config, backend, constructors, *, checkpoint=None, weight_
         if getattr(nn, name, None) is constructor:
             name = f"nn.{name}"
         elif constructor not in included:
+            if constructor is GatedDeltaNet:
+                if CausalConv1d not in included:
+                    definitions.append(getsource(CausalConv1d))
+                    included.add(CausalConv1d)
+                definitions.append(getsource(gated_delta_rule))
             if constructor is Attention:
                 definitions.append(getsource(apply_rotary))
                 definitions.append(getsource(windowed_attention))
@@ -273,6 +279,11 @@ def write_model(path, config, backend, constructors, *, checkpoint=None, weight_
         parameters.extend(f"{key}={value!r}" for key, value in kwargs.items())
         layer_calls.append(f"{name}({', '.join(parameters)}),")
 
+    def call(index, update=True):
+        method = ".residual_update" if update else ""
+        positions = ", position_ids=position_ids" if config.layers[index][1].get("rotary_axes") else ""
+        return f"self[{index}]{method}(hidden{positions})"
+
     forward = ["hidden = token_ids"]
     if config.residual_markers:
         forward.append("saved = []")
@@ -282,14 +293,14 @@ def write_model(path, config, backend, constructors, *, checkpoint=None, weight_
         elif action == "add":
             forward.append("hidden = saved.pop() + hidden")
         elif action == "update":
-            forward.append(f"hidden = self[{group[0]}].residual_update(hidden)")
+            forward.append(f"hidden = {call(group[0])}")
         elif action == "layer":
-            forward.append(f"hidden = self[{group[0]}](hidden)")
+            forward.append(f"hidden = {call(group[0], update=False)}")
         else:
             first, second = group
             forward.extend([
-                f"first = self[{first}].residual_update(hidden)",
-                f"second = self[{second}].residual_update(hidden)",
+                f"first = {call(first)}",
+                f"second = {call(second)}",
                 "hidden = hidden + (first + second)",
             ])
     forward.append("return hidden")
@@ -299,7 +310,7 @@ def write_model(path, config, backend, constructors, *, checkpoint=None, weight_
         "        super().__init__(\n"
         + indent("\n".join(layer_calls), " " * 12)
         + "\n        )\n\n"
-        "    def forward(self, token_ids):\n"
+        "    def forward(self, token_ids, position_ids=None):\n"
         + indent("\n".join(forward), " " * 8)
     )
     definitions += [

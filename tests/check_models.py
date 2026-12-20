@@ -57,6 +57,8 @@ def encode_question(tokenizer, question):
 
 
 def run_engine(name, folder, config, backend, cases, native):
+    eos = config.get("text_config", config).get("eos_token_id")
+    stop_ids = set(eos if isinstance(eos, list) else [eos])
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([sys.executable, ROOT / "radium.py", name, "--backend", backend],
                        cwd=tmp, check=True, stdout=subprocess.DEVNULL)
@@ -81,13 +83,13 @@ def run_engine(name, folder, config, backend, cases, native):
             for _ in range(LIMIT):
                 token, = engine["generate"](model, prompt + output, 1)
                 output.append(token)
-                if token == config["eos_token_id"]:
+                if token in stop_ids:
                     break
             answer = tokenizer.decode(output).strip()
             print(f"  {question}  {answer!r}", flush=True)
             rows.append(dict(question=question, expected=expected, answer=answer,
                              exact=answer.strip(" .!").casefold() == expected.casefold(),
-                             ended=output[-1] == config["eos_token_id"],
+                             ended=output[-1] in stop_ids,
                              prompt_ids=prompt, token_ids=output))
         return rows
 
@@ -98,18 +100,28 @@ def compare_reference(folder, config, rows, native):
     from checkpoint import read_checkpoint_tensors
     from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM
 
-    cfg, cls = {"llama": (LlamaConfig, LlamaForCausalLM),
-                "qwen2": (Qwen2Config, Qwen2ForCausalLM)}[config["model_type"]]
+    text = config.get("text_config", config)
+    if text["model_type"] == "qwen3_5_text":
+        from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+        cfg, cls = Qwen3_5TextConfig, Qwen3_5ForCausalLM
+    else:
+        cfg, cls = {"llama": (LlamaConfig, LlamaForCausalLM),
+                    "qwen2": (Qwen2Config, Qwen2ForCausalLM)}[text["model_type"]]
+    tied = text.get("tie_word_embeddings", config.get("tie_word_embeddings", False))
     with torch.device("meta"):
-        model = cls(cfg(**config))
+        model = cls(cfg(**dict(text, tie_word_embeddings=tied)))
     model.model.rotary_emb = type(model.model.rotary_emb)(config=model.config, device="cpu")
     required = set(model.state_dict())
-    if config.get("tie_word_embeddings"):
+    if tied:
         required.discard("lm_head.weight")
-    state = read_checkpoint_tensors(folder, required, exact=False)
+    prefix = "model.language_model." if "text_config" in config else "model."
+    names = {k: k.replace("model.", prefix, 1) for k in required}
+    tensors = read_checkpoint_tensors(folder, set(names.values()), exact=False)
+    state = {k: tensors[src] for k, src in names.items()}
+    del tensors
     if not native:
         state = {k: v.float() for k, v in state.items()}
-    if config.get("tie_word_embeddings"):
+    if tied:
         state.setdefault("lm_head.weight", state["model.embed_tokens.weight"])
     model.load_state_dict(state, assign=True)
     model.eval()

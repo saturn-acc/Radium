@@ -156,14 +156,81 @@ def muse_glimmer_recipe(config):
     return "\n".join(recipe) + "\n", mapping
 
 
+def qwen35_recipe(config):
+    """Lower the dense Qwen3.5 language decoder, excluding vision and MTP weights."""
+    text = config.get("text_config", config)
+    if (not isinstance(text, dict) or text.get("model_type") != "qwen3_5_text"
+            or config.get("quantization_config") or text.get("quantization_config")
+            or text.get("hidden_act", "silu") != "silu" or text.get("mlp_bias")
+            or text.get("attention_bias") or text.get("attn_output_gate", True) is not True
+            or text.get("num_experts")):
+        raise ValueError("Expected a dense floating-point Qwen3.5 decoder with gated attention and SwiGLU")
+    count = text.get("num_hidden_layers")
+    if type(count) is not int or count <= 0:
+        raise ValueError("Expected a positive num_hidden_layers for Qwen3.5")
+    pattern = text.get("layer_types")
+    if pattern is None:
+        interval = text.get("full_attention_interval", 4)
+        if type(interval) is not int or interval < 1:
+            raise ValueError("Expected a positive full_attention_interval")
+        pattern = ["full_attention" if i % interval == 0 else "linear_attention" for i in range(1, count + 1)]
+    if (not isinstance(pattern, list) or len(pattern) != count
+            or any(op not in ("linear_attention", "full_attention") for op in pattern)):
+        raise ValueError(f"Expected {count} linear_attention or full_attention entries in layer_types")
+
+    required = ["rms_norm_eps", "intermediate_size"]
+    if "linear_attention" in pattern:
+        required += ["linear_conv_kernel_dim", "linear_num_key_heads", "linear_num_value_heads",
+                     "linear_key_head_dim", "linear_value_head_dim"]
+    if "full_attention" in pattern:
+        required += ["head_dim", "num_key_value_heads"]
+        if not (text.get("rope_parameters") or text.get("rope_theta")):
+            raise ValueError("Qwen3.5 full attention requires RoPE settings")
+    for name in required:
+        if text.get(name) is None:
+            raise ValueError(f"Missing Qwen3.5 setting {name}")
+
+    prefix = "model.language_model." if "text_config" in config else "model."
+    recipe = ["tokenizer", "embedding"]
+    mapping = {"0.weight": prefix + "embed_tokens.weight"}
+    for i, kind in enumerate(pattern):
+        layer = f"{prefix}layers.{i}."
+        j = 4 * i + 1
+        mapping[f"{j}.weight"] = layer + "input_layernorm.weight"
+        if kind == "linear_attention":
+            mixer = "gated_deltanet"
+            for part in ("in_proj_qkv.weight", "in_proj_z.weight", "in_proj_a.weight", "in_proj_b.weight",
+                         "dt_bias", "A_log", "norm.weight", "out_proj.weight"):
+                mapping[f"{j+1}.{part}"] = layer + "linear_attn." + part
+            mapping[f"{j+1}.conv1d.conv.weight"] = layer + "linear_attn.conv1d.weight"
+        else:
+            mixer = "gated_attention packed_gate=true qk_norm=true centered_qk_norm=true"
+            mapping[f"{j+1}.qkv.weight"] = [layer + f"self_attn.{p}_proj.weight" for p in "qkv"]
+            mapping[f"{j+1}.output.weight"] = layer + "self_attn.o_proj.weight"
+            for part in ("q_norm", "k_norm"):
+                mapping[f"{j+1}.{part}.weight"] = layer + f"self_attn.{part}.weight"
+        recipe.extend(["save input", "centered_rmsnorm", mixer, "add input",
+                       "save input", "centered_rmsnorm", "swiglu", "add input"])
+        mapping[f"{j+2}.weight"] = layer + "post_attention_layernorm.weight"
+        mapping[f"{j+3}.gate_and_value.weight"] = [layer + f"mlp.{p}_proj.weight" for p in ("gate", "up")]
+        mapping[f"{j+3}.output.weight"] = layer + "mlp.down_proj.weight"
+    recipe.extend(["centered_rmsnorm", "lm_head"])
+    mapping[f"{4*count+1}.weight"] = prefix + "norm.weight"
+    tied = text.get("tie_word_embeddings", config.get("tie_word_embeddings", False))
+    mapping[f"{4*count+2}.weight"] = mapping["0.weight"] if tied else "lm_head.weight"
+    return "\n".join(recipe) + "\n", mapping
+
+
 def decoder_recipe(config):
+    if isinstance(config, dict) and config.get("model_type") in ("qwen3_5", "qwen3_5_text"):
+        return qwen35_recipe(config)
     if isinstance(config, dict) and config.get("model_type") in ("muse_glimmer", "muse_glimmer_text"):
         return muse_glimmer_recipe(config)
     if (not isinstance(config, dict) or config.get("model_type") not in ("llama", "qwen2")
             or config.get("quantization_config") or config.get("use_sliding_window")
             or config.get("hidden_act", "silu") != "silu" or config.get("mlp_bias")
             or config.get("attention_bias") or config.get("rope_interleaved")):
-        raise ValueError("Expected a dense Llama, Qwen2 or Muse Glimmer decoder with floating-point weights")
+        raise ValueError("Expected a dense Llama, Qwen2, Qwen3.5 or Muse Glimmer decoder with floating-point weights")
     count = config.get("num_hidden_layers")
     if type(count) is not int or count <= 0:
         raise ValueError("Expected a positive num_hidden_layers in config.json")
