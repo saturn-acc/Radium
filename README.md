@@ -6,14 +6,24 @@ Choose a backend and Radium writes one Python or C++ file. It reuses an existing
 
 ## Install
 
+Install with `curl` from a directory where you want to keep the new `Radium` folder.
+
+```sh
+mkdir Radium &&
+  curl -fsSL https://github.com/saturn-acc/Radium/archive/refs/heads/main.tar.gz |
+  tar -xz -C Radium --strip-components=1 &&
+  ./Radium/setup
+```
+
+Or clone with Git.
+
 ```sh
 git clone https://github.com/saturn-acc/Radium.git
 cd Radium
 ./setup
-radium --version
 ```
 
-Keep the checkout in place. If setup updates your shell path, open a new terminal before running `radium`.
+Keep the `Radium` folder in place. If setup updates your shell path, open a new terminal. Run `radium --version` to verify the installation.
 
 ## Compile a model
 
