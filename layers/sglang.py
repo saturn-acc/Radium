@@ -52,7 +52,3 @@ def sgl_moe_route(logits, top_k):
     load_sgl_kernels().topk_softmax(weights, indices, flat, renormalize=True)
     shape = (*logits.shape[:-1], top_k)
     return weights.to(logits.dtype).reshape(shape), indices.long().reshape(shape)
-
-
-def sgl_sample_top_p(probabilities, top_p):
-    return load_sgl_kernels().top_p_sampling_from_probs(probabilities, top_p)

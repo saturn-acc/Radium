@@ -37,7 +37,7 @@ class Attention(nn.Module):
         self, width: int, heads: int, backend: str = "torch",
         *, bias: bool = False, kv_heads: int = None, head_dim: int = None,
         qkv_bias: bool = None, rotary_frequencies=(), rotary_interleaved=False,
-        rotary_axes=(), packed_gate=False, centered_qk_norm=False,
+        rotary_axes=(), packed_gate=False, centered_qk_norm=False, learned_qk_norm=False,
         sliding_window=None, gated=False, qk_norm=False, qk_norm_eps=1e-5, query_scale=1.0,
     ):
         super().__init__()
@@ -58,7 +58,10 @@ class Attention(nn.Module):
         self.sliding_window = sliding_window
         self.gate = nn.Linear(width, self.query_width, bias=False) if gated and not packed_gate else None
         self.q_norm = self.k_norm = None
-        if qk_norm:
+        if learned_qk_norm:
+            self.q_norm = nn.RMSNorm(self.head_width, eps=qk_norm_eps)
+            self.k_norm = nn.RMSNorm(self.head_width, eps=qk_norm_eps)
+        elif qk_norm:
             norm = dict(eps=qk_norm_eps, centered=centered_qk_norm, backend=backend)
             self.q_norm = VariantRMSNorm(self.head_width, **norm)
             self.k_norm = VariantRMSNorm(self.head_width, **norm)

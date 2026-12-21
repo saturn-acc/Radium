@@ -1,4 +1,4 @@
-"""Read locally cached Hugging Face checkpoints without modifying their snapshots."""
+"""Resolve Hugging Face model definitions independently of inference weights."""
 
 import json
 import math
@@ -19,7 +19,11 @@ def repositories():
             yield "/".join(parts), entry
 
 
-def snapshot(entry):
+class MissingDefinition(ValueError):
+    """The selected snapshot exists but contains no model definition."""
+
+
+def snapshot(entry, *, config_only=False, allow_gguf=False, allow_recipe=False):
     snapshots = entry / "snapshots"
     ref = entry / "refs" / "main"
     if ref.is_file():
@@ -32,7 +36,24 @@ def snapshot(entry):
         if len(revisions) != 1:
             raise ValueError(f"No unique default revision. Pass a snapshot directory from {snapshots}")
         folder = revisions[0]
-    files = ["config.json"]
+    if allow_recipe and (folder / "architecture.txt").is_file():
+        return folder
+    if allow_gguf and any(folder.glob("*.gguf")):
+        return folder
+    if config_only:
+        if not (folder / "config.json").is_file():
+            raise MissingDefinition(f"Incomplete Hugging Face snapshot. Missing {folder / 'config.json'}")
+        return folder
+    files = ["config.json", *weight_files(folder)]
+    for name in files:
+        if not (folder / name).is_file():
+            raise ValueError(f"Incomplete Hugging Face snapshot. Missing {folder / name}")
+    return folder
+
+
+def weight_files(folder):
+    """Validate the index before using any shard names as paths."""
+    files = []
     index = folder / "model.safetensors.index.json"
     if index.is_file():
         data = json.loads(index.read_text(encoding="utf-8"))
@@ -45,16 +66,95 @@ def snapshot(entry):
         files.extend(sorted(set(mapping.values())))
     else:
         if not (folder / "model.safetensors").is_file() and any(folder.glob("*.gguf")):
-            raise ValueError("This snapshot contains GGUF weights. Radium requires floating-point safetensors.")
+            raise ValueError("GGUF weights detected. Pass a GGUF file with --backend llama.cpp or --backend sglang.")
         files.append("model.safetensors")
-    for name in files:
-        if not (folder / name).is_file():
-            raise ValueError(f"Incomplete Hugging Face snapshot. Missing {folder / name}")
+    return files
+
+
+def gguf_in_folder(folder):
+    """Never pick a quantization or a shard by directory order."""
+    files = [file for file in folder.glob("*.gguf") if file.is_file()]
+    if len(files) > 1:
+        raise ValueError("Multiple GGUF files. Pass one file explicitly (the first shard for a split model).")
+    return files[0] if files else None
+
+
+def resolve_gguf(value, *, offline=False):
+    """Prefer a local GGUF, then the exact cached file. Only hf:// can fetch weights."""
+    path = Path(value).expanduser()
+    if path.is_file() and path.suffix.lower() == ".gguf":
+        return path
+
+    from huggingface_hub import hf_hub_download, try_to_load_from_cache
+    from huggingface_hub.utils import validate_repo_id
+    from httpx import HTTPError
+
+    remote = value.startswith("hf://")
+    parts = value.removeprefix("hf://").split("/")
+    if (len(parts) < 3 or any(piece in ("", ".", "..") or "\\" in piece for piece in parts)
+            or not parts[-1].lower().endswith(".gguf")):
+        if remote:
+            raise ValueError("Expected hf://owner/repo/filename.gguf")
+        return None
+    repo = "/".join(parts[:2])
+    name = "/".join(parts[2:])
+    validate_repo_id(repo)
+    cached = try_to_load_from_cache(repo, name, cache_dir=cache_root())
+    if isinstance(cached, str) and Path(cached).is_file():
+        return Path(cached)
+    # Some manually populated caches have a single snapshot without refs/main.
+    entry = cache_root() / ("models--" + repo.replace("/", "--"))
+    snapshots = entry / "snapshots"
+    if snapshots.is_dir() and not (entry / "refs/main").exists():
+        revisions = [folder for folder in snapshots.iterdir() if folder.is_dir()]
+        if len(revisions) == 1 and (revisions[0] / name).is_file():
+            return revisions[0] / name
+    if offline or constants.HF_HUB_OFFLINE:
+        raise ValueError(f"{repo}/{name} is not cached and Hugging Face lookup is offline")
+    if not remote:
+        raise ValueError(f"Missing input: {value}. To download this GGUF, use hf://{repo}/{name}")
+    try:
+        return Path(hf_hub_download(repo, name, cache_dir=cache_root()))
+    except (OSError, HTTPError) as exc:
+        raise ValueError(f"Cannot fetch GGUF {repo}/{name}: {exc}") from exc
+
+
+def resolve_definition(value, *, offline=False, allow_gguf=False):
+    """Only a full owner/repo ID can trigger a download. Never run repository code."""
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.utils import validate_repo_id
+    from httpx import HTTPError
+
+    path = Path(value).expanduser()
+    if path.is_file() or (path.is_dir() and (value != path.name or (path / "architecture.txt").is_file())):
+        return None
+    try:
+        cached = find_cached_model(value, config_only=True, allow_gguf=allow_gguf, allow_recipe=True)
+    except MissingDefinition:
+        if value.count("/") != 1 or offline or constants.HF_HUB_OFFLINE:
+            raise
+        cached = None
+    if cached or path.exists() or value.count("/") != 1 or path.suffix.lower() in {".gguf", ".txt", ".json", ".rad"}:
+        return cached
+    try:
+        validate_repo_id(value)
+    except ValueError:
+        return None
+    if offline or constants.HF_HUB_OFFLINE:
+        raise ValueError(f"{value} is not cached and Hugging Face lookup is offline")
+    try:
+        folder = Path(snapshot_download(value, cache_dir=cache_root(),
+                                        allow_patterns=["config.json", "architecture.txt", "weight-map.json"]))
+    except (OSError, HTTPError) as exc:
+        raise ValueError(f"Cannot fetch Hugging Face model {value}: {exc}") from exc
+    if not any((folder / name).is_file() for name in ("config.json", "architecture.txt")):
+        raise ValueError(f"{value} has no config.json or architecture.txt. For GGUF pass a local file.")
     return folder
 
 
-def find_cached_model(value):
+def find_cached_model(value, *, config_only=False, allow_gguf=False, allow_recipe=False):
     """Prefer full IDs, then exact repo names, then unambiguous short names."""
+    options = dict(config_only=config_only, allow_gguf=allow_gguf, allow_recipe=allow_recipe)
     key = str(value).casefold()
     matches = []
     for repo, entry in repositories():
@@ -62,7 +162,7 @@ def find_cached_model(value):
         base = name.removesuffix("-instruct")
         short = re.sub(r"^llama-(?=[0-9])", "llama", base)
         if key == repo.casefold():
-            return snapshot(entry)
+            return snapshot(entry, **options)
         if key in (name, base, short):
             matches.append((key != name, repo, entry))
     if not matches:
@@ -71,18 +171,24 @@ def find_cached_model(value):
     choices = [(repo, entry) for rank, repo, entry in matches if rank == best]
     if len(choices) > 1:
         raise ValueError("Ambiguous cached model. Use a full ID: " + ", ".join(r for r, _ in choices))
-    return snapshot(choices[0][1])
+    return snapshot(choices[0][1], **options)
 
 
 def list_models():
     print(f"Hugging Face cache · {cache_root()}")
     for repo, entry in repositories():
         try:
-            snapshot(entry)
+            folder = snapshot(entry, config_only=True, allow_recipe=True, allow_gguf=True)
+            if any(folder.glob("*.gguf")) and not (folder / "config.json").is_file():
+                for file in sorted(folder.glob("*.gguf")):
+                    if file.is_file():
+                        print(f"  {repo}/{file.name}  (GGUF)")
+            elif all((folder / name).is_file() for name in weight_files(folder)):
+                print(f"  {repo}")
+            else:
+                print(f"  {repo}  (definition cached, weights incomplete)")
         except ValueError as error:
             print(f"  {repo}  ({error})")
-        else:
-            print(f"  {repo}")
 
 
 def muse_glimmer_recipe(config):
@@ -226,15 +332,20 @@ def decoder_recipe(config):
         return qwen35_recipe(config)
     if isinstance(config, dict) and config.get("model_type") in ("muse_glimmer", "muse_glimmer_text"):
         return muse_glimmer_recipe(config)
-    if (not isinstance(config, dict) or config.get("model_type") not in ("llama", "qwen2")
+    if (not isinstance(config, dict) or config.get("model_type") not in ("llama", "qwen2", "qwen3")
             or config.get("quantization_config") or config.get("use_sliding_window")
             or config.get("hidden_act", "silu") != "silu" or config.get("mlp_bias")
             or config.get("attention_bias") or config.get("rope_interleaved")):
-        raise ValueError("Expected a dense Llama, Qwen2, Qwen3.5 or Muse Glimmer decoder with floating-point weights")
+        raise ValueError("Expected a dense Llama, Qwen2, Qwen3, Qwen3.5 or Muse Glimmer decoder with floating-point weights")
     count = config.get("num_hidden_layers")
     if type(count) is not int or count <= 0:
         raise ValueError("Expected a positive num_hidden_layers in config.json")
-    block = "save input\nrmsnorm\nattention\nadd input\nsave input\nrmsnorm\nswiglu\nadd input\n"
+    qk_norm = config["model_type"] == "qwen3"
+    if qk_norm and (config.get("num_experts") or config.get("sliding_window")
+                    or any(t != "full_attention" for t in config.get("layer_types") or [])):
+        raise ValueError("The automatic Qwen3 recipe requires dense full-attention blocks")
+    attention = "attention qk_norm=true learned_qk_norm=true" if qk_norm else "attention"
+    block = f"save input\nrmsnorm\n{attention}\nadd input\nsave input\nrmsnorm\nswiglu\nadd input\n"
     recipe = "tokenizer\nembedding\n" + block * count + "rmsnorm\nlm_head\n"
 
     mapping = {"0.weight": "model.embed_tokens.weight"}
@@ -246,6 +357,9 @@ def decoder_recipe(config):
         for part in parts:
             mapping[f"{j+1}.qkv.{part}"] = [layer + f"self_attn.{p}_proj.{part}" for p in "qkv"]
         mapping[f"{j+1}.output.weight"] = layer + "self_attn.o_proj.weight"
+        if qk_norm:
+            for part in ("q_norm", "k_norm"):
+                mapping[f"{j+1}.{part}.weight"] = layer + f"self_attn.{part}.weight"
         mapping[f"{j+2}.weight"] = layer + "post_attention_layernorm.weight"
         mapping[f"{j+3}.gate_and_value.weight"] = [layer + f"mlp.{p}_proj.weight" for p in ("gate", "up")]
         mapping[f"{j+3}.output.weight"] = layer + "mlp.down_proj.weight"

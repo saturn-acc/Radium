@@ -2,18 +2,26 @@ __pycache__/
 *.egg-info/
 build/
 dist/
-.venv/
+.venv
+.pytest_cache/
+.ruff_cache/
+.DS_Store
 
 # Local checkpoints and downloaded model workspaces
 /models/
-/llama3.2-1b/
 *.safetensors
 *.safetensors.index.json
 *.gguf
+*.ggml
+*.ckpt
+*.onnx
+*.onnx.data
 *.pt
 *.pth
 pytorch_model*.bin
 
-# Standalone engine emitted by the compiler
+# Model adapters emitted by the compiler
 model.py
 *-engine.py
+*-llamacpp-engine.cpp
+*-llamacpp-reference.cpp

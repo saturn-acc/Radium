@@ -1,6 +1,6 @@
 /*
 Adapted from AtomicBot-ai/atomic-engine df989059ea612e9539ac6a7ffd9088f160b03146
-engine/metal/src/poly/{basic,attention}.metal. See third_party/atomic-engine.
+engine/metal/src/poly/{basic,attention}.metal. See atomic.LICENSE.
 MIT License
 
 Copyright (c) 2026 Niko1221 and the Strata contributors
@@ -149,19 +149,6 @@ kernel void poly_route(device const float* logits, device float* weights, device
         ids[row*used+lane] = my_id;
         weights[row*used+lane] = w/total;
     }
-}
-
-// poly_likeliest, index only, with first-index tie breaking.
-kernel void poly_likeliest(device const float* x, device int* out, constant long& n,
-                           uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    x += row*n;
-    float m = -INFINITY;
-    for (int i = lane; i < n; i += 32) m = max(m, x[i]);
-    m = simd_max(m);
-    int at = n;
-    for (int i = lane; i < n; i += 32) if (x[i] == m) at = min(at, i);
-    at = simd_min(at);
-    if (!lane) out[row] = at < n ? at : 0;
 }
 
 // poly_elementwise kind 7. Gather only the selected experts, so Radium

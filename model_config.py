@@ -9,6 +9,16 @@ from dataclasses import dataclass, field, replace
 from difflib import get_close_matches
 
 
+SGLANG_MLPS = {"gemma3_mlp", "deepseek_mlp", "relu2_mlp"}
+SGLANG_EXPERTS = {"mixtral_moe", "qwen3_moe"}
+SGLANG_NORMS = {"gemma3_rmsnorm", "gemma4_rmsnorm"}
+SGLANG_STATE = {"mamba1", "falcon_mamba", "mamba2", "lfm2_short_conv"}
+SGLANG_BLOCKS = SGLANG_STATE | SGLANG_MLPS | SGLANG_EXPERTS | SGLANG_NORMS | {"mixtral_attention", "gemma3_embedding", "native", "deepseek_mla"}
+ATTENTION_BLOCKS = {"attention", "mixtral_attention", "deepseek_mla"}
+FEED_FORWARD = {"mlp", "swiglu", "geglu", "geglu_tanh"} | SGLANG_MLPS
+RESIDUAL_BLOCKS = SGLANG_STATE | FEED_FORWARD | ATTENTION_BLOCKS | SGLANG_EXPERTS | {"moe", "gated_deltanet"}
+
+
 def resolve_rope(parameters, head_dim):
     """Compile fixed-frequency RoPE settings into model-independent rotations."""
     if parameters is None:
@@ -88,11 +98,11 @@ class ModelConfig:
     layers: list[tuple[str, dict]]
     parallel_attention_mlp: bool = False
     residual_markers: dict[int, list[str]] = field(default_factory=dict)
+    # Native runtimes construct their own RoPE caches from the original parameters.
+    rope_by_layer: dict[int, dict] = field(default_factory=dict)
 
     def execution_steps(self):
         """Resolve explicit residual scopes and legacy parallel pairs in recipe order."""
-        feed_forward = {"mlp", "swiglu", "geglu", "geglu_tanh"}
-        residual_blocks = feed_forward | {"attention", "moe", "gated_deltanet"}
         depth = 0
         index = 0
         while index < len(self.layers):
@@ -102,13 +112,13 @@ class ModelConfig:
             kind = self.layers[index][0]
             following = self.layers[index + 1][0] if index + 1 < len(self.layers) else None
             if self.parallel_attention_mlp and not depth and index + 1 not in self.residual_markers and (
-                (kind == "attention" and following in feed_forward)
-                or (kind in feed_forward and following == "attention")
+                (kind in ATTENTION_BLOCKS and following in FEED_FORWARD)
+                or (kind in FEED_FORWARD and following in ATTENTION_BLOCKS)
             ):
                 yield "parallel", (index, index + 1)
                 index += 2
             else:
-                yield ("update" if depth and kind in residual_blocks else "layer"), (index,)
+                yield ("update" if depth and kind in RESIDUAL_BLOCKS else "layer"), (index,)
                 index += 1
 
     def layer_groups(self):
@@ -150,7 +160,7 @@ class ModelConfig:
             "attention": {"heads": heads, "kv_heads": None, "head_dim": None, "bias": False,
                           "sliding_window": None, "gated": False, "qk_norm": False,
                           "qk_norm_eps": metadata.get("rms_norm_eps", 1e-5), "query_scale": 1.0,
-                          "packed_gate": False, "centered_qk_norm": False},
+                          "packed_gate": False, "centered_qk_norm": False, "learned_qk_norm": False},
             "causal_conv1d": {"kernel_size": 4, "bias": False},
             "gated_deltanet": {
                 "key_heads": metadata.get("linear_num_key_heads", heads),
@@ -194,10 +204,41 @@ class ModelConfig:
                 inner_width=metadata.get("moe_intermediate_size", metadata.get("intermediate_size")),
             )
 
+        for kind in SGLANG_NORMS:
+            defaults[kind] = {"eps": metadata.get("rms_norm_eps", 1e-6)}
+        for kind in SGLANG_MLPS:
+            defaults[kind] = {"inner_width": metadata.get("intermediate_size", 4 * width)}
+        for kind in SGLANG_EXPERTS:
+            defaults[kind] = {key: defaults["moe"][key] for key in ("experts", "top_k", "inner_width")}
+        defaults["qwen3_moe"]["norm_topk_prob"] = metadata.get("norm_topk_prob", True)
+        defaults["gemma3_embedding"] = {}
+        defaults["mixtral_attention"] = dict(heads=heads, kv_heads=metadata.get("num_key_value_heads", heads),
+                                              rope_theta=(rope or {}).get("rope_theta", 10000))
+        defaults["lfm2_short_conv"] = dict(kernel_size=metadata.get("conv_L_cache", 3),
+                                           bias=metadata.get("conv_bias", False))
+        for kind in ("mamba1", "falcon_mamba", "mamba2"):
+            values = dict(inner_width=metadata.get("intermediate_size", width * 2),
+                          state_size=metadata.get("state_size", 128 if kind == "mamba2" else 16),
+                          kernel_size=metadata.get("conv_kernel", 4), bias=metadata.get("use_bias", False),
+                          conv_bias=metadata.get("use_conv_bias", True), eps=metadata.get("layer_norm_epsilon", 1e-5))
+            if kind == "mamba2":
+                values.update(head_dim=metadata.get("head_dim", 64), groups=metadata.get("n_groups", 1))
+            else:
+                values.update(time_step_rank=metadata.get("time_step_rank", (width + 15)//16))
+            defaults[kind] = values
+        defaults["deepseek_mla"] = dict(heads=heads, q_lora_rank=metadata.get("q_lora_rank"),
+                                        kv_lora_rank=metadata.get("kv_lora_rank", 512),
+                                        qk_nope_head_dim=metadata.get("qk_nope_head_dim", 128),
+                                        qk_rope_head_dim=metadata.get("qk_rope_head_dim", 64),
+                                        v_head_dim=metadata.get("v_head_dim", 128),
+                                        eps=metadata.get("rms_norm_eps", 1e-6),
+                                        rope_theta=(rope or {}).get("rope_theta", 10000))
+        defaults["native"] = {}
         entries = config.get("layers")
         if not isinstance(entries, list):
             raise ValueError("layers must be an ordered list")
         layers = []
+        rope_by_layer = {}
         for index, entry in enumerate(entries):
             entry = {"type": entry} if isinstance(entry, str) else entry
             kind = entry.get("type") if isinstance(entry, dict) else None
@@ -209,16 +250,24 @@ class ModelConfig:
             if not isinstance(kind, str) or kind not in defaults:
                 raise ValueError(f"Unsupported block at layer {index + 1}: {kind}")
             overrides = {key: value for key, value in entry.items() if key != "type"}
+            if kind == "native":
+                unknown = overrides.keys() - {"block", "init", "inputs", "weights", "result", "cache"}
+                if unknown:
+                    raise ValueError(f"Unknown native settings: {sorted(unknown)}")
+                layers.append((kind, overrides))
+                continue
             if kind == "attention" and "rope_theta" in overrides:
                 if "rope_parameters" in overrides:
                     raise ValueError("Specify only one of rope_theta and rope_parameters")
                 overrides["rope_parameters"] = {"rope_theta": overrides.pop("rope_theta")}
             unknown = overrides.keys() - defaults[kind].keys()
+            if kind == "attention":
+                unknown.difference_update(("qkv_bias", "logit_cap", "gemma3_qk_norm"))
             if unknown:
                 raise ValueError(f"Unknown settings for {kind}: {', '.join(sorted(unknown))}")
             settings = defaults[kind] | overrides
             rope_parameters = settings.pop("rope_parameters", None)
-            if metadata and kind in feed_forward:
+            if metadata and kind in FEED_FORWARD:
                 if "intermediate_size" not in metadata and "inner_width" not in overrides:
                     raise ValueError(f"{kind} requires intermediate_size in the checkpoint config")
             if kind == "attention":
@@ -230,13 +279,13 @@ class ModelConfig:
                         raise ValueError("Width must be divisible by attention heads when head_dim is omitted")
                     settings["head_dim"] = width // query_heads
             for name, value in settings.items():
-                if name in ("sliding_window", "softcap") and value is None:
+                if name in ("sliding_window", "softcap", "q_lora_rank") and value is None:
                     continue
-                if name in ("eps", "qk_norm_eps", "query_scale", "output_multiplier", "softcap"):
+                if name in ("eps", "qk_norm_eps", "query_scale", "output_multiplier", "softcap", "logit_cap", "rope_theta"):
                     if kind == "rmsnorm" and value is None:
                         continue
                     valid = type(value) in (int, float) and 0 < value < math.inf
-                elif name.endswith("bias") or name in ("gated", "qk_norm", "packed_gate", "centered_qk_norm"):
+                elif name.endswith("bias") or name in ("norm_topk_prob", "gemma3_qk_norm", "gated", "qk_norm", "packed_gate", "centered_qk_norm", "learned_qk_norm"):
                     valid = type(value) is bool
                 elif name == "activation":
                     valid = value in ("silu", "gelu", "gelu_new", "relu")
@@ -244,33 +293,41 @@ class ModelConfig:
                     valid = type(value) is int and value > 0
                 if not valid:
                     raise ValueError(f"Invalid {kind}.{name}: {value!r}")
-            if kind == "attention" and settings["heads"] % settings["kv_heads"]:
+            if kind in ("attention", "mixtral_attention") and settings["heads"] % settings["kv_heads"]:
                 raise ValueError("Query heads must be divisible by key/value heads")
             if kind == "attention":
+                if settings.get("gemma3_qk_norm") and (not settings["qk_norm"] or settings["centered_qk_norm"]
+                                                       or settings["learned_qk_norm"]):
+                    raise ValueError("gemma3_qk_norm requires qk_norm alone")
                 if settings["packed_gate"] and not settings["gated"]:
                     raise ValueError("packed_gate requires gated attention")
                 if settings["centered_qk_norm"] and not settings["qk_norm"]:
                     raise ValueError("centered_qk_norm requires qk_norm")
+                if settings["learned_qk_norm"] and (not settings["qk_norm"] or settings["centered_qk_norm"]):
+                    raise ValueError("learned_qk_norm requires qk_norm without centered_qk_norm")
                 settings.update(resolve_rope(rope_parameters, settings["head_dim"]))
+                if rope_parameters is not None:
+                    rope_by_layer[index] = dict(rope_parameters)
             if kind == "gated_deltanet" and settings["value_heads"] % settings["key_heads"]:
                 raise ValueError("DeltaNet value_heads must be divisible by key_heads")
-            if kind == "moe" and settings["top_k"] > settings["experts"]:
+            if (kind == "moe" or kind in SGLANG_EXPERTS) and settings["top_k"] > settings["experts"]:
                 raise ValueError("MoE requires 1 <= top_k <= experts")
             layers.append((kind, settings))
 
         kinds = [kind for kind, _ in layers]
         if tokenizer == "byte":
-            if kinds[:1] != ["embedding"]:
+            if kinds[:1] not in (["embedding"], ["gemma3_embedding"]):
                 layers.insert(0, ("embedding", defaults["embedding"]))
+                rope_by_layer = {i+1: params for i, params in rope_by_layer.items()}
             if kinds[-1:] != ["lm_head"]:
                 layers.append(("lm_head", defaults["lm_head"]))
         kinds = [kind for kind, _ in layers]
         if (
-            kinds[:1] != ["embedding"] or kinds[-1:] != ["lm_head"]
-            or "embedding" in kinds[1:] or "lm_head" in kinds[:-1]
+            kinds[:1] not in (["embedding"], ["gemma3_embedding"]) or kinds[-1:] != ["lm_head"]
+            or "embedding" in kinds[1:] or "gemma3_embedding" in kinds[1:] or "lm_head" in kinds[:-1]
         ):
             raise ValueError("The graph must start with embedding and end with lm_head")
-        return cls(vocab, width, tokenizer, layers)
+        return cls(vocab, width, tokenizer, layers, rope_by_layer=rope_by_layer)
 
     @classmethod
     def from_spec(cls, source, *, checkpoint_config=None, recipe=False):
@@ -318,7 +375,7 @@ class ModelConfig:
             ops = ops[1:]
             options = options[1:]
         if recipe:
-            if not ops or ops[:1] != ["embedding"]:
+            if not ops or ops[0] not in ("embedding", "gemma3_embedding"):
                 ops.insert(0, "embedding")
                 options.insert(0, {})
             if ops[-1:] != ["lm_head"]:
@@ -343,7 +400,7 @@ class ModelConfig:
             else:
                 names = ("embedding", "rmsnorm", "centered_rmsnorm", "scaleless_rmsnorm",
                          "layernorm", "attention", "gated_attention", "gated_deltanet", "causal_conv1d", "moe", "mlp",
-                         "swiglu", "geglu", "geglu_tanh", "lm_head")
+                         "swiglu", "geglu", "geglu_tanh", "lm_head", *sorted(SGLANG_BLOCKS))
                 if recipe and op not in names:
                     if op == "tokenizer":
                         raise ValueError("tokenizer must appear at the start of the recipe")
@@ -363,3 +420,36 @@ class ModelConfig:
             raise ValueError("Each 'save input' requires a matching 'add input'")
         model = cls.from_mapping(dict(config, layers=layers), checkpoint_config=checkpoint_config)
         return replace(model, parallel_attention_mlp=True, residual_markers=markers) if recipe else model
+
+
+def from_layers(data, metadata=None):
+    """Resolve a JSON graph with optional Hugging Face dimensions and residual scopes."""
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON model object")
+    if "radium_recipe" in data:
+        raise ValueError("Provide only one of layers and radium_recipe")
+    if "hidden_size" in data or "text_config" in data:
+        if metadata is not None:
+            raise ValueError("Choose embedded dimensions or --model-config")
+        metadata = data
+        data = {"layers": data.get("layers")}
+    else:
+        data = {k: v for k, v in data.items() if k not in ("architectures", "model_type")}
+    entries = data.get("layers")
+    if not isinstance(entries, list):
+        raise ValueError("layers must be an ordered list")
+    layers, markers, depth = [], {}, 0
+    for entry in entries:
+        if entry in ("save input", "add input"):
+            action = entry.split()[0]
+            markers.setdefault(len(layers), []).append(action)
+            depth += 1 if action == "save" else -1
+            if depth < 0:
+                raise ValueError("add input requires an earlier save input")
+        else:
+            layers.append(entry)
+    if depth or len(layers) in markers:
+        raise ValueError("Close all save input scopes before lm_head")
+    config = ModelConfig.from_mapping(dict(data, layers=layers), checkpoint_config=metadata)
+    config.residual_markers = markers
+    return config

@@ -94,10 +94,3 @@ def atomic_moe_sum(outputs, weights, ids):
     atomic_library().poly_moe_sum(x, weights, ids, out, count, weights.size(-1), width,
                                   threads=out.numel())
     return out
-
-
-def atomic_argmax(logits):
-    x = atomic_buffer(logits)
-    ids = x.new_empty(x.shape[:-1], dtype=torch.int32)
-    atomic_library().poly_likeliest(x, ids, x.size(-1), threads=ids.numel() * 32, group_size=32)
-    return ids.long()

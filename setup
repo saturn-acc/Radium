@@ -18,7 +18,8 @@ else
     uv="$tools_dir/uv"
 fi
 
-environment="$project/.venv"
+environment="${XDG_DATA_HOME:-$HOME/.local/share}/radium/environments/Radium"
+mkdir -p "$(dirname "$environment")"
 if [ ! -x "$environment/bin/python" ]; then
     "$uv" venv --python 3.12 "$environment"
 fi
