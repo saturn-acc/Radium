@@ -121,11 +121,6 @@ class ModelConfig:
                 yield ("update" if depth and kind in RESIDUAL_BLOCKS else "layer"), (index,)
                 index += 1
 
-    def layer_groups(self):
-        for _, indices in self.execution_steps():
-            if indices:
-                yield indices
-
     @classmethod
     def from_mapping(cls, config, *, checkpoint_config=None):
         if not isinstance(config, dict) or config.keys() - {"vocab", "width", "heads", "tokenizer", "layers", "rope_parameters"}:
@@ -161,7 +156,6 @@ class ModelConfig:
                           "sliding_window": None, "gated": False, "qk_norm": False,
                           "qk_norm_eps": metadata.get("rms_norm_eps", 1e-5), "query_scale": 1.0,
                           "packed_gate": False, "centered_qk_norm": False, "learned_qk_norm": False},
-            "causal_conv1d": {"kernel_size": 4, "bias": False},
             "gated_deltanet": {
                 "key_heads": metadata.get("linear_num_key_heads", heads),
                 "value_heads": metadata.get("linear_num_value_heads", heads),
@@ -399,7 +393,7 @@ class ModelConfig:
                 layers.append({"type": match[1], "inner_width": int(match[2])})
             else:
                 names = ("embedding", "rmsnorm", "centered_rmsnorm", "scaleless_rmsnorm",
-                         "layernorm", "attention", "gated_attention", "gated_deltanet", "causal_conv1d", "moe", "mlp",
+                         "layernorm", "attention", "gated_attention", "gated_deltanet", "moe", "mlp",
                          "swiglu", "geglu", "geglu_tanh", "lm_head", *sorted(SGLANG_BLOCKS))
                 if recipe and op not in names:
                     if op == "tokenizer":

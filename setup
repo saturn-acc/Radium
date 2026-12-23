@@ -2,10 +2,6 @@
 set -eu
 
 project=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" != arm64 ]; then
-    echo "Radium's PyTorch wheels require Apple silicon on macOS. On an Apple silicon Mac, reopen Terminal without Rosetta and run ./setup again." >&2
-    exit 1
-fi
 
 # uv can install Python too, so a fresh Mac only needs the checkout and curl.
 if command -v uv >/dev/null 2>&1; then

@@ -2,7 +2,7 @@
 
 Radium is a compiler that turns a Hugging Face model definition or a custom layer recipe into a **model adapter**. An adapter is the source code that tells an inference engine how to build the model's layers and connect them to its weights.
 
-Choose a backend and Radium writes one Python or C++ file. It reuses an existing adapter when one matches or builds one from supported layers. The inference engine runs the model and handles chat.
+Radium exports one Python file for SGLang or one C++ file for llama.cpp. It reuses an existing adapter when one matches or builds one from supported layers. The inference engine runs the model and handles chat.
 
 ## Install
 
@@ -49,26 +49,22 @@ radium MODEL [--backend BACKEND] [-o FILE] [--offline]
 
 | `--backend` | Output |
 | --- | --- |
-| `sglang` | Native SGLang model adapter in Python |
+| `sglang` (default) | Native SGLang model adapter in Python |
 | `llama.cpp` | Native llama.cpp model adapter in C++ |
-| `torch` (default) | Importable PyTorch model |
-| `sgl` | PyTorch model using standalone SGL kernels |
-| `atomic` | PyTorch model using bundled Metal kernels |
-| `mps` | PyTorch model targeting Apple MPS |
 
 ### Export options
 
 | Option | What it does |
 | --- | --- |
-| `-o FILE`, `--output FILE` | Set the output path. Use `.cpp` for llama.cpp and `.py` for other backends. |
+| `-o FILE`, `--output FILE` | Set the output path. Use `.cpp` for llama.cpp and `.py` for SGLang. |
 | `--offline` | Use only local files and cached models. |
 | `--weights VALUE` | Find weights by cached model ID, local name, file, shard index, or folder. |
-| `--checkpoint PATH` | Use a local PyTorch or safetensors checkpoint instead of `--weights`. |
+| `--checkpoint PATH` | Use a local safetensors checkpoint instead of `--weights`. |
 | `--weight-map FILE` | Map Radium parameter names to checkpoint tensor names with a JSON file. |
 | `--model-config FILE` | Read layer dimensions from a separate configuration file for a recipe. |
 | `--llamacpp-reference` | Copy an existing llama.cpp adapter for reference. Use with `--backend llama.cpp` and omit `-o`. |
 
-Separate weights, checkpoints, and weight maps apply to compatible Python exports only.
+Use separate weights, checkpoints, and weight maps only with SGLang recipes.
 
 ### Explore models and commands
 

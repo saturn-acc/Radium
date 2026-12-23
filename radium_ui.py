@@ -133,17 +133,15 @@ def welcome():
 
 
 def engine_suffix(backend):
-    return {"sglang": "-sglang-engine.py", "llama.cpp": "-llamacpp-engine.cpp"}.get(backend, "-engine.py")
+    return {"sglang": "-sglang-engine.py", "llama.cpp": "-llamacpp-engine.cpp"}[backend]
 
 
 def saved(output, backend, *, reference=False):
     """Keep the full filename on a line of its own, even in narrow terminals."""
     if reference:
         kind = "llama.cpp reference source"
-    elif backend in ("llama.cpp", "sglang"):
-        kind = "SGLang adapter" if backend == "sglang" else "llama.cpp adapter"
     else:
-        kind = f"Python model adapter ({backend})"
+        kind = {"sglang": "SGLang adapter", "llama.cpp": "llama.cpp adapter"}[backend]
     if _interactive():
         columns, lines = shutil.get_terminal_size()
         if columns >= 35 and lines >= 28:

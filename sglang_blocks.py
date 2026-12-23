@@ -8,8 +8,6 @@ from pathlib import Path
 from pprint import pformat
 from textwrap import indent
 
-from checkpoint import check_checkpoint_keys
-
 
 BLOCKS = {}
 
@@ -562,6 +560,18 @@ def head(b, name, s):
     b.forward.append("return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)")
 
 
+def check_checkpoint_keys(keys, required, exact):
+    keys = set(keys)
+    required = set(required)
+    missing = required - keys
+    extra = keys - required if exact else set()
+    if missing or extra:
+        raise ValueError(
+            f"Checkpoint tensor names do not match. Missing: {sorted(missing)[:5]}. "
+            f"Unexpected: {sorted(extra)[:5]}. Supply --weight-map for different tensor names."
+        )
+
+
 def validate_weights(checkpoint, weights, *, exact):
     """Check safetensors metadata without materializing any model tensors."""
     from safetensors import SafetensorError, safe_open
@@ -582,7 +592,7 @@ def validate_weights(checkpoint, weights, *, exact):
         shards = {"model.safetensors": set(weights)}
     for file, keys in shards.items():
         try:
-            with safe_open(str(checkpoint / file), framework="pt", device="cpu") as tensors:
+            with safe_open(str(checkpoint / file), framework="np") as tensors:
                 check_checkpoint_keys(tensors.keys(), keys, exact and not index.is_file())
                 for key in sorted(keys):
                     tensor = tensors.get_slice(key)
